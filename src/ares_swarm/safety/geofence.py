@@ -142,20 +142,20 @@ class GeofenceEnforcer:
             dx = p1[0] - p0[0]
             dy = p1[1] - p0[1]
 
-            if p1[0] > x_max_a and abs(dx) > 1e-9:
+            if p1[0] > x_max_a and dx > 1e-9:
                 t_max = min(t_max, max(0.0, (x_max_a - p0[0]) / dx))
                 interv_type = "BOUNDARY_TRUNCATE"
                 relevant_boundary = "arena_x_max"
-            elif p1[0] < x_min_a and abs(dx) > 1e-9:
+            elif p1[0] < x_min_a and dx < -1e-9:
                 t_max = min(t_max, max(0.0, (x_min_a - p0[0]) / dx))
                 interv_type = "BOUNDARY_TRUNCATE"
                 relevant_boundary = "arena_x_min"
 
-            if p1[1] > y_max_a and abs(dy) > 1e-9:
+            if p1[1] > y_max_a and dy > 1e-9:
                 t_max = min(t_max, max(0.0, (y_max_a - p0[1]) / dy))
                 interv_type = "BOUNDARY_TRUNCATE"
                 relevant_boundary = "arena_y_max"
-            elif p1[1] < y_min_a and abs(dy) > 1e-9:
+            elif p1[1] < y_min_a and dy < -1e-9:
                 t_max = min(t_max, max(0.0, (y_min_a - p0[1]) / dy))
                 interv_type = "BOUNDARY_TRUNCATE"
                 relevant_boundary = "arena_y_min"
@@ -168,17 +168,17 @@ class GeofenceEnforcer:
                 dx = p1[0] - p0[0]
                 dy = p1[1] - p0[1]
 
-                if p1[1] > y_max_c and abs(dy) > 1e-9:
+                if p1[1] > y_max_c and dy > 1e-9:
                     t_max = min(t_max, max(0.0, (y_max_c - p0[1]) / dy))
                     interv_type = "BOUNDARY_TRUNCATE"
                     relevant_boundary = "corridor_y_max"
-                elif p1[1] < y_min_c and abs(dy) > 1e-9:
+                elif p1[1] < y_min_c and dy < -1e-9:
                     t_max = min(t_max, max(0.0, (y_min_c - p0[1]) / dy))
                     interv_type = "BOUNDARY_TRUNCATE"
                     relevant_boundary = "corridor_y_min"
 
                 # Check western boundary and staging pad
-                if p1[0] < x_min_c and abs(dx) > 1e-9:
+                if p1[0] < x_min_c and dx < -1e-9:
                     dist_pad_target = math.hypot(
                         p1[0] - self.airspace.staging_pad_center[0],
                         p1[1] - self.airspace.staging_pad_center[1],

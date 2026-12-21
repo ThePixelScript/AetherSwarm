@@ -497,6 +497,7 @@ class MissionRunner:
                 enable_battery_rth=True,
                 enable_time_rth=self.scenario.return_by_mission_end,
                 enable_sortie_rth=enable_sortie_rth,
+                rth_lanes=self.rth_router.uav_rth_lanes if hasattr(self, "rth_router") and self.rth_router else None,
             )
             if rth_cmds:
                 res_rth = self.state_store.apply(rth_cmds)
@@ -773,11 +774,21 @@ class MissionRunner:
             tick_events.extend(dep_events)
 
         # 6. Delta Physics Simulation Swarm Stepping (Batched transaction)
+        flight_phases = None
+        if self.airspace is not None:
+            snap_pre_step = self.state_store.snapshot()
+            flight_phases = {
+                uid: self.airspace.determine_flight_phase(u, self.safety_assessor._uav_flight_phases.get(uid))
+                for uid, u in snap_pre_step.uavs.items()
+            }
         step_res = self.sim_engine.step_swarm(
             speed=self.scenario.speed_limit,
             separation_enforcer=self.separation_enforcer,
             geofence_enforcer=self.geofence_enforcer,
             airspace=self.airspace,
+            flight_phases=flight_phases,
+            flight_records=getattr(self.safety_assessor.report, "uav_flight_records", None),
+            max_sortie_duration_s=self.safety_assessor.max_sortie_duration_s,
         )
         applied_commands.extend(step_res.applied_commands)
         rejected_commands.extend(step_res.rejected_commands)

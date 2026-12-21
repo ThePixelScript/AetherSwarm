@@ -59,12 +59,14 @@ def test_pad_cannot_arrive_before_safety_rth():
     assert rows[1124]["station_m"]["P"] > 180
     assert rows[1139]["rth"]["I"] == "NONE"
     assert rows[1140]["rth"]["I"] == "ACTIVE" and "audit" not in rows[1140]["chains"]
-    # U holds return support until its own mandatory RTH trigger at 1161;
-    # I detours around U while preserving separation and D stays connected.
-    assert rows[1160]["rth"]["U"] == "NONE" and rows[1161]["rth"]["U"] == "ACTIVE"
-    assert rows[1182]["rth"]["I"] == "ACTIVE" and rows[1183]["rth"]["I"] == "COMPLETE"
-    assert all("D" in rows[t]["connected"] for t in range(1140, 1184))
-    assert min(rows[t]["swept_m"] for t in range(1140, 1184) if rows[t]["swept_m"]) >= 20
+    # U holds return support until its own mandatory RTH trigger at 1159
+    # (exact lane-route distance hypot(15,20)+75=100m -> 20s + 20s margin + 12s stagger = 52s remaining,
+    # vs legacy 90m -> 18s -> 50s at 1161);
+    # I clears U and lands at 1180 while preserving separation and D stays connected.
+    assert rows[1158]["rth"]["U"] == "NONE" and rows[1159]["rth"]["U"] == "ACTIVE"
+    assert rows[1179]["rth"]["I"] == "ACTIVE" and rows[1180]["rth"]["I"] == "COMPLETE"
+    assert all("D" in rows[t]["connected"] for t in range(1140, 1181))
+    assert min(rows[t]["swept_m"] for t in range(1140, 1181) if rows[t]["swept_m"]) >= 20
     assert not any(r["swaps"] or r["chains"].get("audit", {}).get("pending") for r in rows.values())
     assert not any(r["rejections"] for r in rows.values())
     assert not rows[1799]["violations"]

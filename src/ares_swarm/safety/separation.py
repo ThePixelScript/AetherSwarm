@@ -57,17 +57,25 @@ class SeparationEnforcer:
         self.total_interventions: int = 0
         self.per_uav_interventions: Dict[str, int] = {}
         self._event_counter: int = 0
+        self._rth_stall_ticks: Dict[str, int] = {}
+        self._rth_escape_sign: Dict[str, float] = {}
+        self._last_rth_pos: Dict[str, Tuple[float, float]] = {}
 
     def reset(self) -> None:
         """Reset internal intervention counts and counters."""
         self.total_interventions = 0
         self.per_uav_interventions.clear()
         self._event_counter = 0
+        self._rth_stall_ticks.clear()
+        self._rth_escape_sign.clear()
+        self._last_rth_pos.clear()
 
     def get_priority_key(
         self,
         uav: UAVState,
         tasks: Mapping[str, TaskState],
+        flight_records: Optional[Mapping[str, Any]] = None,
+        max_sortie_duration_s: float = 1200.0,
     ) -> Tuple[int, float, str]:
         """Compute deterministic priority tuple: (tier, remaining_distance_to_target, uav_id).
 
@@ -92,6 +100,13 @@ class SeparationEnforcer:
                 uav.position_xy[0] - self.gcs_position[0],
                 uav.position_xy[1] - self.gcs_position[1],
             )
+            if flight_records is not None and uav.id in flight_records:
+                rec = flight_records[uav.id]
+                rem_sortie = max(0.0, max_sortie_duration_s - rec.current_sortie_duration_s)
+                # Urgent returning UAVs (tight remaining sortie slack) take precedence
+                # over fresh RTH peers without changing tier ordering vs service/transit/idle.
+                if rem_sortie <= 180.0:
+                    return (2, round(-10000.0 + rem_sortie, 4), uav.id)
             return (2, round(dist_gcs, 4), uav.id)
 
         rem_dist = 0.0
@@ -133,6 +148,8 @@ class SeparationEnforcer:
         airspace: Optional[ChallengeAirspace] = None,
         flight_phases: Optional[Mapping[str, FlightPhase]] = None,
         geofence_enforcer: Optional[Any] = None,
+        flight_records: Optional[Mapping[str, Any]] = None,
+        max_sortie_duration_s: float = 1200.0,
     ) -> Tuple[List[StepPhysicsCommand], List[DomainEvent]]:
         """Compute safe, continuous-timestep StepPhysicsCommands guaranteeing separation >= min_separation_m."""
         commands: List[StepPhysicsCommand] = []
@@ -179,7 +196,11 @@ class SeparationEnforcer:
                 moving_uavs.append(uav)
 
         # 2. Sort moving UAVs by deterministic priority
-        moving_uavs.sort(key=lambda u: self.get_priority_key(u, tasks))
+        moving_uavs.sort(
+            key=lambda u: self.get_priority_key(
+                u, tasks, flight_records=flight_records, max_sortie_duration_s=max_sortie_duration_s
+            )
+        )
 
         # 3. Sequentially evaluate and approve continuous trajectories
         approved_trajectories: List[Tuple[str, Tuple[float, float], Tuple[float, float]]] = []
@@ -227,6 +248,30 @@ class SeparationEnforcer:
             for other_uav in moving_uavs[idx + 1:]:
                 obstacles_to_check.append((other_uav.id, other_uav.position_xy, (0.0, 0.0)))
 
+            uav_phase: Optional[FlightPhase] = None
+            p0_airspace_valid = True
+            p0_zone_dist = 0.0
+            if airspace is not None:
+                uav_phase = (
+                    flight_phases[uav.id]
+                    if (flight_phases is not None and uav.id in flight_phases)
+                    else airspace.determine_flight_phase(uav)
+                )
+                p0_airspace_valid, _ = airspace.validate_position(uav.position_xy, uav_phase)
+                if not p0_airspace_valid:
+                    p0_zone_dist = airspace.distance_to_phase_zone(uav.position_xy, uav_phase)
+
+            def eval_airspace_safe(cand_pos: Tuple[float, float]) -> bool:
+                if airspace is None or uav_phase is None:
+                    return True
+                if p0_airspace_valid:
+                    ok, _ = airspace.validate_segment(uav.position_xy, cand_pos, uav_phase)
+                    return ok
+                ok_end, _ = airspace.validate_position(cand_pos, uav_phase)
+                if ok_end:
+                    return True
+                return airspace.distance_to_phase_zone(cand_pos, uav_phase) < p0_zone_dist - 1e-9
+
             def eval_vel_safe(test_v: Tuple[float, float], alpha: float) -> Tuple[bool, Optional[str], float]:
                 cand_v = (alpha * test_v[0], alpha * test_v[1])
                 worst_min_sep = float("inf")
@@ -251,6 +296,13 @@ class SeparationEnforcer:
                         worst_min_sep = sep
                         worst_partner = obs_id
 
+                cand_pos = (
+                    uav.position_xy[0] + cand_v[0] * dt,
+                    uav.position_xy[1] + cand_v[1] * dt,
+                )
+                if not eval_airspace_safe(cand_pos):
+                    return False, "AIRSPACE", worst_min_sep
+
                 return True, worst_partner, worst_min_sep
 
             def find_best_alpha(test_v: Tuple[float, float]) -> Tuple[float, Optional[str]]:
@@ -274,24 +326,54 @@ class SeparationEnforcer:
             best_v = nom_v
             intervention_type = None
 
-            if chosen_alpha < 0.5 and (nom_v[0] != 0.0 or nom_v[1] != 0.0):
+            # Preserve hold-in-place behavior when a nominal step exits airspace directly
+            # without a GeofenceEnforcer (matches explicit airspace hold contract).
+            if geofence_enforcer is None and airspace is not None and partner_id == "AIRSPACE" and chosen_alpha < 1.0:
+                chosen_alpha = 0.0
+                intervention_type = "HOLD"
+            elif chosen_alpha < 0.5 and (nom_v[0] != 0.0 or nom_v[1] != 0.0):
                 # Direct path blocked: evaluate detour steering angles
                 speed = math.hypot(nom_v[0], nom_v[1])
                 base_angle = math.atan2(nom_v[1], nom_v[0])
                 best_progress = chosen_alpha
 
-                for delta_deg in [25.0, -25.0, 45.0, -45.0, 60.0, -60.0, 75.0, -75.0, 90.0, -90.0, 105.0, -105.0]:
+                detour_angles = [25.0, -25.0, 45.0, -45.0, 60.0, -60.0, 75.0, -75.0, 90.0, -90.0, 105.0, -105.0]
+                if uav.rth_state == RTHState.ACTIVE and self._rth_stall_ticks.get(uav.id, 0) >= 2:
+                    # Persistent RTH stall: allow wider, sign-consistent escape arcs around obstacles
+                    # while strictly preserving separation and segment airspace containment.
+                    pref_sign = self._rth_escape_sign.get(uav.id, 1.0)
+                    extra = [pref_sign * a for a in (120.0, 135.0, 150.0, 165.0)] + [
+                        -pref_sign * a for a in (120.0, 135.0, 150.0, 165.0)
+                    ] + [180.0]
+                    detour_angles = detour_angles + extra
+
+                chosen_delta = 0.0
+                for delta_deg in detour_angles:
                     rad = math.radians(delta_deg)
                     cand_angle = base_angle + rad
                     cand_v = (speed * math.cos(cand_angle), speed * math.sin(cand_angle))
                     cand_alpha, cand_partner = find_best_alpha(cand_v)
-                    cand_progress = cand_alpha * max(0.05, math.cos(rad))
-                    if cand_alpha >= 0.2 and cand_progress > best_progress:
+                    if abs(delta_deg) <= 105.0:
+                        cand_progress = cand_alpha * max(0.05, math.cos(rad))
+                        better = cand_alpha >= 0.2 and cand_progress > best_progress
+                    else:
+                        # Wider escape arc accepted only if standard cone offers no usable move.
+                        cand_progress = cand_alpha * 0.01
+                        better = (
+                            chosen_alpha < 0.2
+                            and cand_alpha >= 0.35
+                            and cand_progress > best_progress
+                        )
+                    if better:
                         best_progress = cand_progress
                         best_v = cand_v
                         partner_id = cand_partner
                         chosen_alpha = cand_alpha
+                        chosen_delta = delta_deg
                         intervention_type = "DETOUR"
+
+                if uav.rth_state == RTHState.ACTIVE and intervention_type == "DETOUR" and abs(chosen_delta) > 105.0:
+                    self._rth_escape_sign[uav.id] = 1.0 if chosen_delta > 0.0 else -1.0
 
             if intervention_type is None:
                 if chosen_alpha < 1e-4:
@@ -309,20 +391,34 @@ class SeparationEnforcer:
                 chosen_alpha * best_v[1],
             )
 
-            # Airspace validation if explicitly provided
-            if airspace is not None and flight_phases is not None and uav.id in flight_phases:
-                phase = flight_phases[uav.id]
-                is_valid, _ = airspace.validate_position(actual_pos, phase)
-                if not is_valid:
+            # Final exact segment containment safety guard (handles floating-point edge cases)
+            airspace_clamped = False
+            if airspace is not None and uav_phase is not None and chosen_alpha > 0.0:
+                if not eval_airspace_safe(actual_pos):
                     chosen_alpha = 0.0
                     actual_pos = uav.position_xy
                     actual_vel = (0.0, 0.0)
                     intervention_type = "HOLD"
+                    airspace_clamped = True
 
             actual_dist = math.hypot(
                 actual_pos[0] - uav.position_xy[0],
                 actual_pos[1] - uav.position_xy[1],
             )
+
+            # Track persistent RTH stalls for sign-consistent deadlock escape.
+            if uav.rth_state == RTHState.ACTIVE:
+                last_p = self._last_rth_pos.get(uav.id)
+                if actual_dist < 0.5 or (last_p is not None and math.hypot(actual_pos[0] - last_p[0], actual_pos[1] - last_p[1]) < 0.5):
+                    self._rth_stall_ticks[uav.id] = self._rth_stall_ticks.get(uav.id, 0) + 1
+                elif intervention_type is None and chosen_alpha >= 0.5:
+                    self._rth_stall_ticks.pop(uav.id, None)
+                    self._rth_escape_sign.pop(uav.id, None)
+                self._last_rth_pos[uav.id] = actual_pos
+            else:
+                self._rth_stall_ticks.pop(uav.id, None)
+                self._rth_escape_sign.pop(uav.id, None)
+                self._last_rth_pos.pop(uav.id, None)
 
             approved_trajectories.append((uav.id, uav.position_xy, actual_vel))
 

@@ -528,3 +528,11 @@ See [GENERALIZATION_BENCHMARK.md](GENERALIZATION_BENCHMARK.md) for the
 sizes x 2 visibility profiles, `eval` + reserved `holdout`), exposed corridor
 geofence / congestion endurance defects, and the Phase 6E pad-bound
 `COMMUNICATION_REPLAN` zero-distance RTH fix (`scripts/benchmark_generalization.py`).
+
+## Phase 6F | Safety & endurance
+
+See [SAFETY_ENDURANCE_BENCHMARK.md](SAFETY_ENDURANCE_BENCHMARK.md) for the
+exact segment geofence gating fix (`13143 -> 0` violations across the same
+128-scenario manifest), `RTHRouter` backoff / urgent-RTH stall escape /
+infeasibility reporting, `N=13` staging audit, and remaining endurance
+deadlock trade-offs (`2149 -> 3665` across `14 -> 18` scenarios).

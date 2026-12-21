@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from ..core.commands import StartRTHCommand
 from ..core.constants import EPSILON
@@ -52,6 +52,14 @@ class SafetyReport:
     relaunch_violations_count: int = 0
     max_observed_sortie_duration_s: float = 0.0
     uav_flight_records: dict[str, UAVFlightRecord] = field(default_factory=dict)
+    infeasible_rth_events: list[dict[str, Any]] = field(default_factory=list)
+    _infeasible_rth_keys: set[tuple[str, str, int]] = field(default_factory=set)
+
+    def record_infeasible_rth(self, key: tuple[str, str, int], info: dict[str, Any]) -> None:
+        if key in self._infeasible_rth_keys:
+            return
+        self._infeasible_rth_keys.add(key)
+        self.infeasible_rth_events.append(info)
 
     def record_violation(self, violation: SafetyViolation) -> None:
         key = (violation.tick, violation.violation_type, tuple(sorted(violation.entity_ids)))
@@ -343,6 +351,8 @@ class SafetyAssessor:
         enable_battery_rth: bool = True,
         enable_time_rth: bool = False,
         enable_sortie_rth: bool = False,
+        rth_lanes: Optional[Mapping[str, float]] = None,
+        max_portal_range_m: float = 96.0,
     ) -> list[StartRTHCommand]:
         """Determine if any active UAV must trigger RTH to prevent battery exhaustion, mission overtime, or sortie expiration."""
         commands: list[StartRTHCommand] = []
@@ -350,10 +360,30 @@ class SafetyAssessor:
         sim_time = snapshot.simulation_time
         sorted_uav_ids = sorted(snapshot.uavs.keys())
 
-        for u in sorted(snapshot.uavs.values(), key=lambda x: x.id):
-            if not u.active or u.rth_state != RTHState.NONE:
-                continue
+        def _route_distance(pos: Tuple[float, float], uav_id: str) -> float:
+            if self.airspace is None:
+                return math.hypot(pos[0] - self.gcs_position[0], pos[1] - self.gcs_position[1])
+            lane_y = rth_lanes[uav_id] if (rth_lanes and uav_id in rth_lanes) else self.gcs_position[1]
+            if pos[0] > 0.5 and self.gcs_position[0] < -1.0:
+                y_low = self.airspace.corridor_bounds_y[0] + 10.0
+                y_high = self.airspace.corridor_bounds_y[1] - 10.0
+                dx_g = abs(0.0 - self.gcs_position[0])
+                if dx_g < max_portal_range_m:
+                    max_dy = math.sqrt(max_portal_range_m ** 2 - dx_g ** 2)
+                    y_low = max(y_low, self.gcs_position[1] - max_dy)
+                    y_high = min(y_high, self.gcs_position[1] + max_dy)
+                portal_y = max(y_low, min(y_high, lane_y)) if y_low <= y_high else self.gcs_position[1]
+                d_arena = math.hypot(pos[0] - 0.0, pos[1] - portal_y)
+                d_corridor = math.hypot(0.0 - self.gcs_position[0], portal_y - lane_y)
+                return d_arena + d_corridor
+            return math.hypot(pos[0] - self.gcs_position[0], pos[1] - lane_y)
 
+        # Count airborne UAVs that are already unaligned/needing return to flag portal/slot infeasibility.
+        urgent_unaligned: list[tuple[str, float, float]] = []
+
+        for u in sorted(snapshot.uavs.values(), key=lambda x: x.id):
+            if not u.active:
+                continue
             rec = self.report.uav_flight_records.get(u.id)
             if rec is not None:
                 is_airborne = rec.is_airborne
@@ -361,21 +391,44 @@ class SafetyAssessor:
                 dist_gcs_raw = math.hypot(u.position_xy[0] - self.gcs_position[0], u.position_xy[1] - self.gcs_position[1])
                 pad_rad = self.airspace.staging_pad_radius_m if self.airspace else 1.0
                 is_airborne = dist_gcs_raw > pad_rad
-
             if not is_airborne:
-                # Not currently airborne (staged or landed)
                 continue
 
-            if self.airspace is not None:
-                # Direct transit to corridor entry (0, 500) then corridor transit to GCS
-                d_arena = math.hypot(u.position_xy[0] - 0.0, u.position_xy[1] - self.gcs_position[1]) if u.position_xy[0] > 0 else 0.0
-                d_corridor = math.hypot(min(0.0, u.position_xy[0]) - self.gcs_position[0], 0.0)
-                dist_to_gcs = d_arena + d_corridor
-            else:
-                dist_to_gcs = math.hypot(u.position_xy[0] - self.gcs_position[0], u.position_xy[1] - self.gcs_position[1])
-
+            dist_to_gcs = _route_distance(u.position_xy, u.id)
             return_time_s = dist_to_gcs / max(1.0, speed_limit)
-            return_energy = (idle_rate * return_time_s + movement_rate * dist_to_gcs) * self.rth_energy_buffer
+            raw_return_energy = idle_rate * return_time_s + movement_rate * dist_to_gcs
+            return_energy = raw_return_energy * self.rth_energy_buffer
+            current_sortie = rec.current_sortie_duration_s if rec else 0.0
+            remaining_sortie = max(0.0, self.max_sortie_duration_s - current_sortie)
+            lane_y = rth_lanes[u.id] if (rth_lanes and u.id in rth_lanes) else self.gcs_position[1]
+
+            if enable_sortie_rth and remaining_sortie < return_time_s - EPSILON:
+                self.report.record_infeasible_rth(
+                    ("SORTIE_UNOBSTRUCTED_INFEASIBLE", u.id, tick),
+                    {
+                        "tick": tick,
+                        "uav_id": u.id,
+                        "reason": "SORTIE_UNOBSTRUCTED_INFEASIBLE",
+                        "remaining_sortie_s": round(remaining_sortie, 2),
+                        "route_time_s": round(return_time_s, 2),
+                    },
+                )
+            if enable_battery_rth and u.battery_energy < raw_return_energy - EPSILON:
+                self.report.record_infeasible_rth(
+                    ("BATTERY_UNOBSTRUCTED_INFEASIBLE", u.id, tick),
+                    {
+                        "tick": tick,
+                        "uav_id": u.id,
+                        "reason": "BATTERY_UNOBSTRUCTED_INFEASIBLE",
+                        "battery_energy": round(u.battery_energy, 2),
+                        "raw_return_energy": round(raw_return_energy, 2),
+                    },
+                )
+            if enable_sortie_rth and abs(u.position_xy[1] - lane_y) > 1e-6:
+                urgent_unaligned.append((u.id, remaining_sortie, return_time_s))
+
+            if u.rth_state != RTHState.NONE:
+                continue
 
             # 1. Battery Trigger
             battery_trigger = enable_battery_rth and (u.battery_energy <= return_energy + EPSILON)
@@ -390,9 +443,7 @@ class SafetyAssessor:
             # 3. Sortie Duration Trigger (V1 Assumption: 1200s limit - required transit time - safety margin)
             sortie_trigger = False
             if enable_sortie_rth:
-                current_sortie = rec.current_sortie_duration_s if rec else 0.0
-                remaining_sortie = max(0.0, self.max_sortie_duration_s - current_sortie)
-                # Transit time to GCS plus safety margin and deterministic stagger to avoid convergence deadlocks
+                # Transit time to GCS along RTH portal/lane plus safety margin and deterministic stagger
                 safety_margin = max(self.rth_safety_margin_s, 20.0)
                 required_rth_time = return_time_s + safety_margin + stagger_time
                 if remaining_sortie <= required_rth_time + EPSILON:
@@ -400,5 +451,22 @@ class SafetyAssessor:
 
             if battery_trigger or time_trigger or sortie_trigger:
                 commands.append(StartRTHCommand(source_tick=tick, uav_id=u.id))
+
+        # Detect infeasible simultaneous lane-alignment deadline pressure (8s heuristic per extra unaligned UAV).
+        if enable_sortie_rth and len(urgent_unaligned) >= 2:
+            urgent_unaligned.sort(key=lambda item: (item[1] - item[2], item[0]))
+            for rank, (uid, rem_s, rt_s) in enumerate(urgent_unaligned):
+                if rank > 0 and rem_s < rt_s + rank * 8.0 - EPSILON:
+                    self.report.record_infeasible_rth(
+                        ("ALIGNMENT_CAPACITY_PRESSURE", uid, tick),
+                        {
+                            "tick": tick,
+                            "uav_id": uid,
+                            "reason": "ALIGNMENT_CAPACITY_PRESSURE",
+                            "rank": rank,
+                            "remaining_sortie_s": round(rem_s, 2),
+                            "route_time_s": round(rt_s, 2),
+                        },
+                    )
 
         return commands

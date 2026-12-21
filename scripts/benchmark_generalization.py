@@ -550,6 +550,8 @@ try:
         "relay_recoveries": manager.relay_recovery_successes if manager is not None else 0,
         "chain_recoveries": manager.relay_chain_recoveries if manager is not None else 0,
         "comm_replans": runner.connectivity_planner.communication_induced_replans if runner.connectivity_planner else 0,
+        "infeasible_rth_events": len(getattr(safety, "infeasible_rth_events", ())),
+        "infeasible_rth_by_reason": dict(Counter(e["reason"] for e in getattr(safety, "infeasible_rth_events", ()))),
     }
 except Exception as exc:
     result = {
@@ -733,6 +735,7 @@ def _paired_summary(
             "chain_recoveries": sum(r["chain_recoveries"] for r in rs),
             "swept_airborne_lt_20": sum(r["min_swept_airborne_m"] is not None and r["min_swept_airborne_m"] < 20.0 - 1e-9 for r in rs),
             "swept_all_lt_20": sum(r["min_swept_all_m"] is not None and r["min_swept_all_m"] < 20.0 - 1e-9 for r in rs),
+            "infeasible_rth_events": sum(r.get("infeasible_rth_events", 0) for r in rs),
             "total_runtime_s": round(sum(r["runtime_s"] for r in rs), 2),
         }
     out["metrics"] = summary_metrics

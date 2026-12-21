@@ -155,3 +155,138 @@ class ChallengeAirspace:
                 return False, f"UAV landed at ({position_xy[0]:.2f}, {position_xy[1]:.2f}) outside staging pad / staging area"
 
         return True, None
+
+    def _segment_breakpoints(
+        self,
+        p0: Tuple[float, float],
+        p1: Tuple[float, float],
+    ) -> list[float]:
+        """Return sorted t in [0, 1] splitting segment p0->p1 at every zone boundary."""
+        x0, y0 = p0
+        dx = p1[0] - x0
+        dy = p1[1] - y0
+        ts = [0.0, 1.0]
+
+        x_c, y_c = self.staging_pad_center
+        x_lines = (
+            self.arena_bounds_x[0],
+            self.arena_bounds_x[1],
+            self.corridor_bounds_x[0],
+            self.corridor_bounds_x[1],
+            x_c - 5.0,
+            x_c + 5.0,
+            0.0,
+        )
+        y_lines = (
+            self.arena_bounds_y[0],
+            self.arena_bounds_y[1],
+            self.corridor_bounds_y[0],
+            self.corridor_bounds_y[1],
+            y_c - 150.0,
+            y_c + 150.0,
+        )
+        if abs(dx) > 1e-12:
+            for xl in x_lines:
+                t = (xl - x0) / dx
+                if 0.0 < t < 1.0:
+                    ts.append(t)
+        if abs(dy) > 1e-12:
+            for yl in y_lines:
+                t = (yl - y0) / dy
+                if 0.0 < t < 1.0:
+                    ts.append(t)
+
+        # Intersections with circular staging pad boundary
+        a = dx * dx + dy * dy
+        if a > 1e-12:
+            fx = x0 - x_c
+            fy = y0 - y_c
+            b = 2.0 * (fx * dx + fy * dy)
+            c = fx * fx + fy * fy - self.staging_pad_radius_m ** 2
+            disc = b * b - 4.0 * a * c
+            if disc >= 0.0:
+                sqrt_d = math.sqrt(disc)
+                for sign in (-1.0, 1.0):
+                    t = (-b + sign * sqrt_d) / (2.0 * a)
+                    if 0.0 < t < 1.0:
+                        ts.append(t)
+
+        ts.sort()
+        return ts
+
+    def is_segment_in_authorized_union(
+        self,
+        p0: Tuple[float, float],
+        p1: Tuple[float, float],
+    ) -> bool:
+        """Exact continuous check that segment [p0, p1] lies within the authorized union."""
+        if (self.is_in_arena(p0) and self.is_in_arena(p1)) or (
+            self.is_in_corridor(p0) and self.is_in_corridor(p1)
+        ) or (self.is_in_staging_pad(p0) and self.is_in_staging_pad(p1)):
+            return True
+        ts = self._segment_breakpoints(p0, p1)
+        x0, y0 = p0
+        dx = p1[0] - x0
+        dy = p1[1] - y0
+        for idx, t in enumerate(ts):
+            if not self.is_in_authorized_union((x0 + t * dx, y0 + t * dy)):
+                return False
+            if idx + 1 < len(ts):
+                tm = 0.5 * (t + ts[idx + 1])
+                if not self.is_in_authorized_union((x0 + tm * dx, y0 + tm * dy)):
+                    return False
+        return True
+
+    def validate_segment(
+        self,
+        p0: Tuple[float, float],
+        p1: Tuple[float, float],
+        flight_phase: FlightPhase,
+    ) -> Tuple[bool, Optional[str]]:
+        """Exact continuous check that segment [p0, p1] stays valid for flight_phase."""
+        if flight_phase == FlightPhase.MISSION:
+            if self.is_in_arena(p0) and self.is_in_arena(p1):
+                return True, None
+        elif flight_phase in (FlightPhase.INGRESS, FlightPhase.EGRESS, FlightPhase.FAILED):
+            if (self.is_in_arena(p0) and self.is_in_arena(p1)) or (
+                self.is_in_corridor(p0) and self.is_in_corridor(p1)
+            ) or (self.is_in_staging_pad(p0) and self.is_in_staging_pad(p1)):
+                return True, None
+        elif flight_phase in (FlightPhase.STAGING, FlightPhase.LANDED):
+            if self.is_in_staging_pad(p0) and self.is_in_staging_pad(p1):
+                return True, None
+        ts = self._segment_breakpoints(p0, p1)
+        x0, y0 = p0
+        dx = p1[0] - x0
+        dy = p1[1] - y0
+        for idx, t in enumerate(ts):
+            ok, reason = self.validate_position((x0 + t * dx, y0 + t * dy), flight_phase)
+            if not ok:
+                return False, reason
+            if idx + 1 < len(ts):
+                tm = 0.5 * (t + ts[idx + 1])
+                ok, reason = self.validate_position((x0 + tm * dx, y0 + tm * dy), flight_phase)
+                if not ok:
+                    return False, reason
+        return True, None
+
+    @staticmethod
+    def _dist_to_rect(p: Tuple[float, float], bx: Tuple[float, float], by: Tuple[float, float]) -> float:
+        dx = max(bx[0] - p[0], 0.0, p[0] - bx[1])
+        dy = max(by[0] - p[1], 0.0, p[1] - by[1])
+        return math.hypot(dx, dy)
+
+    def distance_to_phase_zone(self, p: Tuple[float, float], flight_phase: FlightPhase) -> float:
+        """Exact Euclidean distance from p to the authorized zone for flight_phase."""
+        if flight_phase == FlightPhase.MISSION:
+            return self._dist_to_rect(p, self.arena_bounds_x, self.arena_bounds_y)
+        x_c, y_c = self.staging_pad_center
+        d_pad = max(0.0, math.hypot(p[0] - x_c, p[1] - y_c) - self.staging_pad_radius_m)
+        d_line = self._dist_to_rect(p, (x_c - 5.0, x_c + 5.0), (y_c - 150.0, y_c + 150.0))
+        d_ext = self._dist_to_rect(p, (x_c - 5.0, 0.0), self.corridor_bounds_y)
+        d_staging = min(d_pad, d_line, d_ext)
+        if flight_phase in (FlightPhase.STAGING, FlightPhase.LANDED):
+            return d_staging
+        d_corr = self._dist_to_rect(p, self.corridor_bounds_x, self.corridor_bounds_y)
+        d_arena = self._dist_to_rect(p, self.arena_bounds_x, self.arena_bounds_y)
+        return min(d_staging, d_corr, d_arena)

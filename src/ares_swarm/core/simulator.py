@@ -140,6 +140,8 @@ class SimulationEngine:
         geofence_enforcer: Any = None,
         airspace: Any = None,
         flight_phases: Any = None,
+        flight_records: Any = None,
+        max_sortie_duration_s: float = 1200.0,
     ):
         """Step all active UAVs with targets in one deterministic batch."""
 
@@ -164,6 +166,8 @@ class SimulationEngine:
                 airspace=airspace,
                 flight_phases=flight_phases,
                 geofence_enforcer=geofence_enforcer,
+                flight_records=flight_records,
+                max_sortie_duration_s=max_sortie_duration_s,
             )
             res = self.state_store.apply(commands)
             if events:

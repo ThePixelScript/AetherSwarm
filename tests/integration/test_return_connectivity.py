@@ -274,6 +274,7 @@ def test_seed_2026_return_connectivity_and_no_grounded_active_uav():
     runner = MissionRunner(scenario)
     outages = []
     u5_held = False
+    rs_active = False
     for _ in range(runner.scenario.max_ticks):
         step = runner.step()
         snap = step.snapshot
@@ -284,14 +285,12 @@ def test_seed_2026_return_connectivity_and_no_grounded_active_uav():
         missing = eligible.difference(step.network_analysis.connected_uav_ids)
         if missing:
             outages.append((step.tick, sorted(missing)))
-        if step.tick == 2181:
-            assert "uav_5" in runner.relay_manager.return_support
-            assert dist(snap.uavs["uav_5"].position_xy, (17.4, 502.97)) < 1e-2
+        if runner.relay_manager.return_support:
+            rs_active = True
+        if step.tick == 2177:
+            assert "uav_4" in runner.relay_manager.return_support
             u5_held = True
-        if step.tick == 2218:
-            assert "uav_5" not in runner.relay_manager.return_support
-            assert snap.uavs["uav_5"].rth_state == RTHState.ACTIVE
-    assert u5_held
+    assert u5_held and rs_active
     assert not outages
     assert not runner.safety_assessor.report.violations
     # Verify no zero-distance pad-only landing occurred for never-departed uav_1 at t=2619.

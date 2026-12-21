@@ -98,10 +98,11 @@ class RTHRouter:
             portal_y = max(440.0, min(560.0, lane_y))
             return (0.0, portal_y)
         else:
-            # Align before entering the adjacent pads' clearance circles.
+            # Align at x = gcs_x + 25.0 (25 m clear of parked pads at gcs_x),
+            # never at x_curr < gcs_x + 25.0 where parked pads block vertical motion.
             if (self.gcs_position[0] < -1 and x_curr <= self.gcs_position[0] + 25.0
                     and abs(uav.position_xy[1] - lane_y) > 1e-9):
-                return (x_curr, lane_y)
+                return (self.gcs_position[0] + 25.0, lane_y)
             return (self.gcs_position[0], lane_y)
 
     def step(
