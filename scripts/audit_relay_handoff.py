@@ -1,0 +1,222 @@
+"""Phase 6A observations only. Run from the repository root with src on PYTHONPATH."""
+import argparse
+import json
+from collections import Counter
+from hashlib import sha256
+from math import dist, sqrt
+from pathlib import Path
+
+from ares_swarm.core.commands import (
+    AssignRelayRoleCommand, AssignTaskCommand, FailUAVCommand,
+    HandoffRelayCommand, ReleaseRelayRoleCommand, StepPhysicsCommand,
+)
+from ares_swarm.core.enums import Role
+from ares_swarm.simulation.runner import MissionRunner
+
+
+# XY metres. U is upstream, I the incumbent, D the surveyor, P the spare.
+UPSTREAM, STATION, SURVEY, STANDBY = (15, 500), (105, 500), (195, 500), (105, 540)
+
+
+def experiment(case="warm"):
+    """Fly from four legal pads. Script initial assignments only, never the handoff."""
+    runner = MissionRunner({
+        "duration": 1800, "dt": 1, "speed_limit": 5, "min_separation_m": 20,
+        "communication": {"max_range": 100},
+        "enable_auto_rth": True, "return_by_mission_end": True,
+        "arena": {"bounds_x": [0, 1000], "bounds_y": [0, 1000]},
+        "challenge_profile": {
+            "enabled": True, "enforce_sortie_limit": True, "max_sortie_duration_s": 1200,
+            "enforce_separation": True, "enforce_geofence": True,
+            "enable_relay_manager": True, "enable_connectivity_aware_planning": True,
+            "airspace": {"enabled": True, "staging_pad_radius_m": 75,
+                         "corridor_bounds_y": [400, 600]},
+        },
+        "uavs": [{"id": uid, "position": [-75, y], "battery_capacity": 7560}
+                 for uid, y in zip("IUDP", [500, 520, 460, 540])],
+        "tasks": [{"id": "survey", "position": SURVEY, "spawn_time": 1050, "service_duration": 200}],
+    })
+    manager = runner.relay_manager
+    config = runner.connectivity_planner.config
+    if config.comm_range_m * config.effective_range_factor != 95:
+        raise RuntimeError("Expected a 95 m planning range")
+    commands = {
+        0: AssignRelayRoleCommand(0, "I", STATION, "D"),
+        8: AssignRelayRoleCommand(8, "U", UPSTREAM, "D"),
+        1050: AssignTaskCommand(1050, "D", "survey"),
+    }
+    if case == "warm":
+        # Fly to standby under normal departure sequencing, then become available.
+        commands[950] = AssignRelayRoleCommand(950, "P", STANDBY)
+        commands[1000] = ReleaseRelayRoleCommand(1000, "P", Role.IDLE)
+    elif case == "failure":  # Separate hardware-loss control with P still on its pad.
+        commands[1110] = FailUAVCommand(1110, "I")
+    elif case != "pad":
+        raise ValueError(case)
+
+    for t in range(runner.scenario.max_ticks):
+        if t in commands:
+            result = runner.state_store.apply([commands[t]])
+            if result.rejected_commands:
+                raise RuntimeError(result.rejected_commands)
+        if t == 1050:
+            manager.register_chain(
+                chain_id="audit", relay_ids=["U", "I"], station_positions=[UPSTREAM, STATION],
+                surveyor_id="D", task_id="survey", created_tick=t, created_time=t,
+            )
+        step = runner.step()
+        if t >= 1050:
+            net = runner.comm_analyzer.analyze(step.snapshot)
+            row = observation(runner, step, net)
+            positions = row["xy"]
+            row["links_m"] = {a + b: dist(positions[a], positions[b])
+                              for a, b in ("UI", "ID", "UP", "PD", "IP")}
+            row["station_m"] = {k: dist(positions[k], STATION) for k in "IP"}
+            row["gcs_upstream_m"] = dist(positions["U"], step.snapshot.gcs_position)
+            row["active_links"] = sorted(sorted((link.source_id, link.target_id))
+                                         for link in net.network.links if link.active)
+            row["recoveries"] = manager.relay_chain_recoveries
+            row["violations"] = Counter(v.violation_type for v in runner.safety_assessor.report.violations)
+            yield row
+
+
+def observation(runner, step, net):
+    snap = step.snapshot
+    records = runner.safety_assessor.report.uav_flight_records
+    limit = runner.scenario.challenge_profile.max_sortie_duration_s
+    return {
+        "t": step.tick, "post_tick": snap.simulation_tick,
+        "xy": {k: u.position_xy for k, u in snap.uavs.items()},
+        "target": {k: u.target_position for k, u in snap.uavs.items()},
+        "battery": {k: u.battery_energy for k, u in snap.uavs.items()},
+        "remaining_s": {k: limit - rec.current_sortie_duration_s if rec.is_airborne else None
+                        for k, rec in records.items()},
+        "sortie_seconds": {k: rec.current_sortie_duration_s for k, rec in records.items()},
+        "rth": {k: u.rth_state.name for k, u in snap.uavs.items()},
+        "sortie": {k: u.sortie_state.name for k, u in snap.uavs.items()},
+        "connected": sorted(net.connected_uav_ids),
+        "chains": {k: {"state": c.status, "relays": list(c.relay_ids),
+                       "pending": [dict(h) for h in c.pending_handoffs.values()]}
+                   for k, c in runner.relay_manager.chains.items()},
+        "swaps": [(cmd.uav_id, cmd.replacement_uav_id) for cmd in step.applied_commands
+                  if isinstance(cmd, HandoffRelayCommand)],
+        "events": [(e.event_type.name, e.entity_id, dict(e.payload)) for e in step.events],
+        "rejections": [str(rej) for rej in step.rejected_commands],
+    }
+
+
+def benchmark(path, trace=None):
+    """Run every tick, even if MissionRunner.run would stop early."""
+    runner = MissionRunner(path)
+    manager = runner.relay_manager
+    previous = runner.initial_snapshot
+    connected = longest = outage = empty = 0
+    speed_errors = physics_errors = landing_jumps = swaps = 0
+    peak_speed = 0.0
+    attempts = set()
+    for _ in range(runner.scenario.max_ticks):
+        step = runner.step()
+        snap = step.snapshot
+        net = runner.comm_analyzer.analyze(snap)
+        eligible = {k for k, u in snap.uavs.items()
+                    if u.active and u.sortie_state.name not in ("LANDED", "RECHARGING")}
+        missing = eligible.difference(net.connected_uav_ids)
+        empty += not eligible
+        connected += not missing
+        outage = outage + 1 if missing else 0
+        longest = max(longest, outage)
+        landings = {e.entity_id for e in step.events if e.event_type.name == "UAV_LANDED"}
+        for cmd in step.applied_commands:
+            if isinstance(cmd, StepPhysicsCommand):
+                physics_errors += dist((0, 0), cmd.new_velocity_xy) > runner.scenario.speed_limit + 1e-6
+        for uid, uav in snap.uavs.items():
+            speed = dist(previous.uavs[uid].position_xy, uav.position_xy) / runner.scenario.dt
+            speed_errors += speed > runner.scenario.speed_limit + 1e-6
+            landing_jumps += uid in landings and speed > runner.scenario.speed_limit + 1e-6
+            peak_speed = max(peak_speed, speed)
+        previous = snap
+        swaps += sum(isinstance(cmd, HandoffRelayCommand) for cmd in step.applied_commands)
+        # The manager has no failed-handoff counter. Count distinct dispatched pairs.
+        for chain in manager.chains.values():
+            for slot, h in chain.pending_handoffs.items():
+                attempts.add((chain.chain_id, slot, h["start_tick"], h["replacement_id"]))
+        for uid, h in manager._pending_single_handoffs.items():
+            attempts.add((uid, h["start_time"], h["replacement_id"]))
+        if trace:
+            print(json.dumps(observation(runner, step, net)), file=trace)
+
+    metrics = runner.run(max_ticks=0).metrics_report  # Aggregate the existing history only.
+    safety = runner.safety_assessor.report
+    return {
+        "scenario": path.name, "sha256_lf": sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest(),
+        "ticks": snap.simulation_tick, "connected": connected, "empty": empty, "longest_gap": longest,
+        "complete": metrics.tasks_completed, "total": len(snap.tasks),
+        "delivered": metrics.reports_delivered, "misses": metrics.reports_deadline_exceeded,
+        "min_m": safety.min_observed_separation_m, "separation": safety.separation_violations_count,
+        "geofence": safety.geofence_violations_count, "speed": speed_errors, "peak_mps": peak_speed,
+        "landing_jumps": landing_jumps, "physics_speed": physics_errors,
+        "endurance": safety.flight_duration_violations_count, "max_s": safety.max_observed_sortie_duration_s,
+        "battery": safety.battery_exhaustions_count, "swaps": swaps, "pending_attempts": sorted(attempts),
+        "open_at_end": sum(len(c.pending_handoffs) for c in manager.chains.values())
+                       + len(manager._pending_single_handoffs),
+        "rejected_swaps": sum(isinstance(rej.command, HandoffRelayCommand)
+                              for step in runner.history for rej in step.rejected_commands),
+        "chain_failures": manager.relay_chain_failures, "recharges": metrics.recharge_count,
+        "final": Counter(u.sortie_state.name for u in snap.uavs.values()),
+        "grounded_at_base": sum(runner.airspace.is_in_staging_area(u.position_xy)
+                                and not safety.uav_flight_records[k].is_airborne
+                                for k, u in snap.uavs.items()),
+    }
+
+
+def geometry():
+    """Numerically search the perpendicular bisector at 1 cm resolution."""
+    for radius in (95, 100):
+        for spacing in (80, 90, 95, 98, 100):
+            offsets = [cm / 100 for cm in range(2000, radius * 100 + 1)
+                       if all(dist((0, cm / 100), (x, 0)) <= radius
+                              for x in (-spacing, spacing))]
+            yield {"radius": radius, "spacing": spacing,
+                   "max_safe_offset": max(offsets, default=None),
+                   "s_max": sqrt(radius**2 - 20**2)}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--trace-dir", type=Path, help="New directory outside the repository")
+    parser.add_argument("--missions", nargs="+", type=Path, help="YAML files to benchmark")
+    args = parser.parse_args()
+    if args.trace_dir:
+        if args.trace_dir.resolve().is_relative_to(Path(__file__).resolve().parents[1]):
+            parser.error("Choose a trace directory outside the repository")
+        args.trace_dir.mkdir(parents=True, exist_ok=False)
+    for item in geometry():
+        print(json.dumps(item))
+    for case in ("warm", "pad", "failure"):
+        rows = list(experiment(case))
+        if args.trace_dir:
+            with (args.trace_dir / f"{case}.jsonl").open("x", encoding="utf-8") as trace:
+                for row in rows:
+                    print(json.dumps(row), file=trace)
+        print(json.dumps({
+            "case": case,
+            "dispatch": next((r["t"] for r in rows if r["chains"].get("audit", {}).get("pending")), None),
+            "rth": next((r["t"] for r in rows if r["rth"]["I"] == "ACTIVE"), None),
+            "swap": [r["t"] for r in rows if r["swaps"]],
+            "survey_offline": [r["t"] for r in rows if "D" not in r["connected"]
+                               and r["sortie"]["D"] not in ("LANDED", "RECHARGING")],
+            "last_pending": max((r["t"] for r in rows if r["chains"].get("audit", {}).get("pending")),
+                                default=None),
+            "recoveries": rows[-1]["recoveries"], "violations": rows[-1]["violations"],
+        }))
+    for path in args.missions or []:
+        if args.trace_dir:
+            with (args.trace_dir / f"{path.stem}.jsonl").open("x", encoding="utf-8") as trace:
+                result = benchmark(path, trace)
+        else:
+            result = benchmark(path)
+        print(json.dumps(result))
+
+
+if __name__ == "__main__":
+    main()
