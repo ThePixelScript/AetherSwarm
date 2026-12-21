@@ -13,6 +13,7 @@ Covers the 10 authoritative implementation requirements:
 """
 from __future__ import annotations
 
+from dataclasses import replace
 import math
 from typing import Any, Dict, List, Tuple
 
@@ -22,6 +23,7 @@ from ares_swarm.autonomy.connectivity_planner import (
     ConnectivityAwarePlanner,
     ConnectivityAwarePlannerConfig,
     compute_multihop_stations,
+    is_chain_physically_ready,
 )
 from ares_swarm.autonomy.relay_manager import (
     ChainStatus,
@@ -29,6 +31,7 @@ from ares_swarm.autonomy.relay_manager import (
     RelayChain,
     RelayManagementConfig,
 )
+from ares_swarm.communication.analysis import BaselineCommunicationAnalyzer
 from ares_swarm.core.commands import (
     AssignRelayRoleCommand,
     AssignTaskCommand,
@@ -295,6 +298,39 @@ def test_airborne_relay_reuse():
     assert chosen == "uav_airborne"
 
 
+def test_surveyor_cannot_depend_on_departing_team_for_readiness():
+    manager = DynamicRelayManager()
+    chain = manager.register_chain(chain_id="new", surveyor_id="s", relay_ids=["r"],
+                                   station_positions=[(10, 500)])
+    uavs = {
+        "s": UAVState("s", position_xy=(10, 650), role=Role.SURVEYOR),
+        "r": UAVState("r", position_xy=(10, 500), role=Role.RELAY),
+        "old": UAVState("old", position_xy=(10, 580), role=Role.IDLE),
+    }
+    snap = StateSnapshot(simulation_tick=0, simulation_time=0, state_version=0,
+                         uavs=uavs, tasks={}, gcs_position=(-75, 500))
+    net = BaselineCommunicationAnalyzer(CommunicationConfig(max_range=100)).analyze(snap)
+    assert "s" in net.connected_uav_ids
+    assert not is_chain_physically_ready(chain, snap, net)
+
+
+def test_shared_relay_keeps_existing_station_coverage():
+    # Seed 2026 requested a 22.8 m shift, enough to lose the next radio hop.
+    manager = DynamicRelayManager()
+    station = (8.8, 489.2)
+    downstream = (64.99, 420.25)
+    proposed = (7.73, 511.97)
+    manager.register_chain(chain_id="existing", surveyor_id="s", relay_ids=["a", "b"],
+                           station_positions=[station, downstream])
+    relay = UAVState("a", position_xy=station, role=Role.RELAY, battery_energy=5000)
+    snap = StateSnapshot(simulation_tick=0, simulation_time=0, state_version=0,
+                         uavs={"a": relay}, tasks={}, gcs_position=(-75, 500))
+    assert math.dist(proposed, station) < manager.config.airborne_reuse_tolerance_m
+    assert math.dist(station, downstream) < 100 < math.dist(proposed, downstream)
+    assert manager.select_relay_candidate(snap, "other", proposed) is None
+    assert manager.select_relay_candidate(snap, "other", station) == "a"
+
+
 def test_insufficient_relays_clean_deferral():
     """Requirement 5: Verify clean task deferral and zero UAV dispatches when insufficient relays exist."""
     gcs = (-75.0, 500.0)
@@ -448,10 +484,24 @@ def test_multihop_link_failure_recovery():
     cmds = relay_mgr.step(snapshot=snap, dt=1.0)
 
     assert relay_mgr.relay_chain_failures == 1
-    assert relay_mgr.relay_chain_recoveries == 1
-    assert chain.status == ChainStatus.ACTIVE
+    assert relay_mgr.relay_chain_recoveries == 0
+    assert chain.status == ChainStatus.FORMING
     assert chain.relay_ids == ["uav_r1", "uav_rep"]
     assert relay_mgr.relay_to_chain.get("uav_rep") == "chain_test"
+
+    analyzer = BaselineCommunicationAnalyzer(CommunicationConfig(max_range=100))
+    transit = replace(snap, state_version=2, uavs={
+        **snap.uavs, "uav_rep": replace(uav_rep, role=Role.RELAY)})
+    relay_mgr.step(transit, analyzer.analyze(transit))
+    assert relay_mgr.relay_chain_recoveries == 0
+    restored = replace(transit, state_version=3, uavs={
+        **transit.uavs, "uav_rep": replace(uav_rep, role=Role.RELAY, position_xy=(95, 521))})
+    relay_mgr.step(restored, analyzer.analyze(transit))
+    assert relay_mgr.relay_chain_recoveries == 0  # stale network
+    for _ in range(2):
+        relay_mgr.step(restored, analyzer.analyze(restored))
+    assert relay_mgr.relay_chain_recoveries == relay_mgr.relay_recovery_successes == 1
+    assert chain.status == ChainStatus.ACTIVE
 
 
 def test_multihop_unrecoverable_break_replan():

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from pathlib import Path
 from types import MappingProxyType
 import pytest
@@ -9,6 +10,8 @@ import pytest
 from ares_swarm.autonomy.a0_adapter import A0AutonomyAdapter
 from ares_swarm.autonomy.relay_manager import DynamicRelayManager, RelayManagementConfig
 from ares_swarm.autonomy.task_allocator import A0TaskAllocator
+from ares_swarm.communication.analysis import BaselineCommunicationAnalyzer
+from ares_swarm.communication.config import CommunicationConfig
 from ares_swarm.core.commands import (
     AssignRelayRoleCommand,
     AssignTaskCommand,
@@ -180,13 +183,19 @@ def test_relay_replacement_and_recovery():
 
     cmds = rm.step(snap)
     assert rm.relay_losses >= 1
-    assert rm.relay_recovery_successes >= 1
+    assert rm.relay_recovery_successes == 0  # Dispatch alone supplies no route evidence.
 
     assign_cmd = next((c for c in cmds if isinstance(c, AssignRelayRoleCommand)), None)
     assert assign_cmd is not None
     assert assign_cmd.uav_id == "uav_backup"
     assert assign_cmd.target_position == (15.0, 500.0)
     assert assign_cmd.relay_for_uav_id == "uav_surv"
+
+    restored = replace(snap, state_version=2, uavs={
+        **snap.uavs, "uav_backup": replace(uav_backup, role=Role.RELAY, position_xy=(15, 521))})
+    gamma = BaselineCommunicationAnalyzer(CommunicationConfig())
+    rm.step(restored, gamma.analyze(restored))
+    assert rm.relay_recovery_successes == 1
 
 
 def test_relay_rth_causing_handoff():

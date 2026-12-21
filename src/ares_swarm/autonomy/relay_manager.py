@@ -106,6 +106,8 @@ class DynamicRelayManager:
         self._active_handoff: Optional[Dict[str, Any]] = None
         self._handoff_completed: bool = False
         self._pending_single_handoffs: Dict[str, Dict[str, Any]] = {}
+        self._pending_recoveries: Dict[str, Tuple[str, Optional[str]]] = {}
+        self.return_support: Dict[str, str] = {}
 
     def reset(self) -> None:
         """Reset internal relay manager state."""
@@ -131,6 +133,8 @@ class DynamicRelayManager:
         self._active_handoff = None
         self._handoff_completed = False
         self._pending_single_handoffs.clear()
+        self._pending_recoveries.clear()
+        self.return_support.clear()
 
     def register_chain(
         self,
@@ -208,6 +212,9 @@ class DynamicRelayManager:
                 self.relay_to_surveyor.pop(rid, None)
                 self.relay_positions.pop(rid, None)
                 self.relay_dependent_surveyors.pop(rid, None)
+                self._pending_recoveries.pop(rid, None)
+                if rid in self.return_support:
+                    continue
                 # A prior safety RTH already released the role and owns the route.
                 if snapshot is not None and not usable(snapshot.uavs.get(rid)):
                     continue
@@ -264,6 +271,26 @@ class DynamicRelayManager:
             if h.get("replacement_id") == uav_id or h.get("incumbent_id") == uav_id:
                 return True
         return False
+
+    def _check_recoveries(self, snapshot, gcs_id, links):
+        """Credit legacy replacements once, only on the required live route."""
+        for rid, (sid, cid) in list(self._pending_recoveries.items()):
+            chain = self.chains.get(cid) if cid else None
+            if (self.relay_to_surveyor.get(rid) != sid or not usable(snapshot.uavs.get(sid))
+                    or not usable(snapshot.uavs.get(rid))
+                    or (cid and (not chain or rid not in chain.relay_ids))):
+                self._pending_recoveries.pop(rid)
+                continue
+            relays = chain.relay_ids if chain else [rid]
+            path = [gcs_id, *relays, sid]
+            if (all(usable(snapshot.uavs.get(k)) and snapshot.uavs[k].role == Role.RELAY
+                    for k in relays)
+                    and all((a, b) in links for a, b in zip(path, path[1:]))):
+                self._pending_recoveries.pop(rid)
+                self.relay_recovery_successes += 1
+                if chain:
+                    chain.status = ChainStatus.ACTIVE
+                    self.relay_chain_recoveries += 1
 
     def _verify_replacement_connectivity(
         self,
@@ -373,7 +400,7 @@ class DynamicRelayManager:
         gcs_pos = snapshot.gcs_position
 
         for u in sorted(snapshot.uavs.values(), key=lambda x: x.id):
-            if u.id in excluded or self.is_in_pending_handoff(u.id):
+            if u.id in excluded or u.id in self.return_support or self.is_in_pending_handoff(u.id):
                 continue
 
             # 1. Operational availability checks
@@ -393,6 +420,13 @@ class DynamicRelayManager:
                 curr_st = self.relay_positions[u.id]
                 d_st = math.hypot(curr_st[0] - relay_position[0], curr_st[1] - relay_position[1])
                 if d_st > self.config.airborne_reuse_tolerance_m:
+                    continue
+                # The 25 m reuse preference cannot authorize moving a shared
+                # relay outside another chain's 5 m readiness radius.
+                if any(math.dist(station, relay_position) > 5.0
+                       for chain in self.chains.values()
+                       for rid, station in zip(chain.relay_ids, chain.station_positions)
+                       if rid == u.id):
                     continue
 
             d_to_relay = math.hypot(u.position_xy[0] - relay_position[0], u.position_xy[1] - relay_position[1])
@@ -544,6 +578,30 @@ class DynamicRelayManager:
         sim_time = snapshot.simulation_time
         gcs_pos = snapshot.gcs_position
 
+        net = network_analysis
+        gcs_id = net.gcs_id if net else None
+        links = set()
+        if (net and net.network and net.gcs_id and net.snapshot_revision == snapshot.state_version
+                and net.simulation_time == sim_time):
+            for edge in net.network.links:
+                if edge.active and edge.estimated_pdr > 0:
+                    a, b = edge.source_id, edge.target_id
+                    links.update(((a, b), (b, a)))
+        self._check_recoveries(snapshot, gcs_id, links)
+
+        # A surviving first hop can cover a returning surveyor. Keep it stationary
+        # only until direct contact or independent safety RTH, whichever comes first.
+        for rid, sid in list(self.return_support.items()):
+            relay = snapshot.uavs.get(rid)
+            returning = snapshot.uavs.get(sid)
+            if (usable(relay) and returning and returning.rth_state == RTHState.ACTIVE
+                    and (gcs_id, rid) in links and (gcs_id, sid) not in links):
+                continue
+            self.return_support.pop(rid)
+            if usable(relay) and relay.role == Role.RELAY:
+                commands.extend([ReleaseRelayRoleCommand(tick, rid, Role.IDLE), StartRTHCommand(tick, rid)])
+                self.relay_releases += 1
+
         # Track connectivity around handoff
         for surv_id, r_id in list(self.surveyor_to_relay.items()):
             is_connected = bool(network_analysis and surv_id in network_analysis.connected_uav_ids)
@@ -579,6 +637,12 @@ class DynamicRelayManager:
                     self.relay_chain_failures += 1
                     if any(not snapshot.uavs.get(r) or not snapshot.uavs[r].active for r in chain.relay_ids):
                         self.relay_losses += 1
+                        first = chain.relay_ids[0]
+                        if (guard.scenario.enable_auto_rth and (gcs_id, first) in links
+                                and (gcs_id, surv.id) not in links and usable(snapshot.uavs.get(first))
+                                and snapshot.uavs[first].role == Role.RELAY
+                                and len(self.relay_dependent_surveyors.get(first, ())) == 1):
+                            self.return_support[first] = surv.id
                 chain.status = ChainStatus.DEGRADED
                 continue
 
@@ -751,8 +815,8 @@ class DynamicRelayManager:
                         self.relay_to_chain.pop(rid, None)
                         self.relay_to_surveyor.pop(rid, None)
                         self.relay_positions.pop(rid, None)
-                        self.relay_recovery_successes += 1
-                        self.relay_chain_recoveries += 1
+                        self._pending_recoveries[rep_id] = (chain.surveyor_id, chain.chain_id)
+                        chain.status = ChainStatus.FORMING
                         self.relay_assignments += 1
                     else:
                         chain.status = ChainStatus.DEGRADED
@@ -933,7 +997,7 @@ class DynamicRelayManager:
                         self.surveyor_to_relay[surveyor_id] = rep_id
                         self.relay_to_surveyor[rep_id] = surveyor_id
                         self.relay_positions[rep_id] = relay_pos
-                        self.relay_recovery_successes += 1
+                        self._pending_recoveries[rep_id] = (surveyor_id, None)
                         self.relay_assignments += 1
                 self.relay_to_surveyor.pop(relay.id, None)
                 self.relay_positions.pop(relay.id, None)

@@ -40,6 +40,14 @@ def is_chain_physically_ready(chain, snapshot, network_analysis) -> bool:
                                        SortieState.LANDED, SortieState.RECHARGING)
                 or uid not in connected):
             return False
+    # A reassigned surveyor may still have a route through the departing
+    # previous team. Require coverage from the GCS or its own live chain.
+    path = [network_analysis.gcs_id, *chain.relay_ids]
+    links = {frozenset((edge.source_id, edge.target_id)) for edge in network_analysis.network.links
+             if edge.active and edge.estimated_pdr > 0}
+    if (not all(frozenset(pair) in links for pair in zip(path, path[1:]))
+            or not any(frozenset((k, chain.surveyor_id)) in links for k in path)):
+        return False
     return all(math.dist(snapshot.uavs[uid].position_xy, station) <= 5.0
                for uid, station in zip(chain.relay_ids, chain.station_positions))
 
@@ -189,6 +197,7 @@ class ConnectivityAwarePlannerConfig:
     max_chain_relays: int = 12
     allow_partial_chains: bool = False  # Enabled in runner for large scenarios
     sensor_fov_radius_m: float = 0.0
+    blocked_portal_timeout_s: float = 30.0
 
 
 class ConnectivityAwarePlanner:
@@ -247,6 +256,7 @@ class ConnectivityAwarePlanner:
 
         # Disconnection tracking per active surveyor
         self._disconnected_time: Dict[str, float] = {}
+        self._portal_wait: Dict[str, float] = {}
 
     def reset(self) -> None:
         """Reset all planner metrics and active tracking state."""
@@ -260,6 +270,7 @@ class ConnectivityAwarePlanner:
         self.tasks_deferred_insufficient_relays = 0
         self.max_hop_count = 0
         self._disconnected_time.clear()
+        self._portal_wait.clear()
 
     def check_task_connectivity_feasibility(
         self,
@@ -336,7 +347,7 @@ class ConnectivityAwarePlanner:
             if r.role == Role.RELAY and r.active and r.failure_state == FailureState.NORMAL and r.rth_state == RTHState.NONE
         ]
         for relay in active_relays:
-            if self.relay_manager.is_in_pending_handoff(relay.id):
+            if relay.id in self.relay_manager.return_support or self.relay_manager.is_in_pending_handoff(relay.id):
                 continue
             if network_analysis and relay.id in network_analysis.connected_uav_ids:
                 d_relay_poi = math.hypot(relay.position_xy[0] - task.position_xy[0], relay.position_xy[1] - task.position_xy[1])
@@ -504,11 +515,14 @@ class ConnectivityAwarePlanner:
         network_analysis: Optional[NetworkAnalysis] = None,
         flight_records: Optional[Dict[str, Any]] = None,
         dt: float = 1.0,
+        clearance_m: float = 0.0,
+        corridor_bounds_y: Tuple[float, float] = (450.0, 550.0),
     ) -> List[Command]:
         """Monitor currently servicing UAVs and trigger replanning if communication is lost."""
         commands: List[Command] = []
         tick = snapshot.simulation_tick
         connected_ids = set(network_analysis.connected_uav_ids) if network_analysis else set()
+        previous_wait, self._portal_wait = self._portal_wait, {}
 
         active_surveyors = [
             u for u in snapshot.uavs.values()
@@ -639,12 +653,33 @@ class ConnectivityAwarePlanner:
                 # Chain is operational or no chain needed: release surveyor toward task position
                 pts = compute_corridor_path(snapshot.gcs_position, task.position_xy)
                 if surv.position_xy[0] < -1.0 and len(pts) > 2:
-                    if surv.target_position != (0.0, 500.0):
+                    portal = pts[1]
+                    # A stationed relay can block the nominal portal. Try either
+                    # edge of its exclusion zone, preferring the task side.
+                    if chain and clearance_m > 0:
+                        relays = [snapshot.uavs[k].position_xy for k in chain.relay_ids]
+                        # Let ordinary detours work first. Count only consecutive
+                        # blocked ticks within one clearance radius.
+                        if (surv.position_xy[0] >= -clearance_m
+                                and any(math.dist(p, portal) < clearance_m for p in relays)):
+                            self._portal_wait[surv.id] = previous_wait.get(surv.id, 0.0) + dt
+                        if self._portal_wait.get(surv.id, 0.0) >= self.config.blocked_portal_timeout_s:
+                            side = 1 if task.position_xy[1] >= portal[1] else -1
+                            low, high = corridor_bounds_y
+                            for sign in (side, -side):
+                                candidate = (portal[0], portal[1] + sign * 2 * clearance_m)
+                                if (low < candidate[1] < high
+                                        and math.dist(candidate, snapshot.gcs_position)
+                                        <= self.config.comm_range_m * self.config.effective_range_factor
+                                        and all(math.dist(p, candidate) >= clearance_m for p in relays)):
+                                    portal = candidate
+                                    break
+                    if surv.target_position != portal:
                         commands.append(
                             SetTargetPositionCommand(
                                 source_tick=tick,
                                 uav_id=surv.id,
-                                target_position=(0.0, 500.0),
+                                target_position=portal,
                                 speed=self.config.speed_limit,
                             )
                         )

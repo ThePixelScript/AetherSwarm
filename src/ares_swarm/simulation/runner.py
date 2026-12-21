@@ -428,6 +428,8 @@ class MissionRunner:
             self.rth_router.reset()
             for u_id, u_item in self.initial_snapshot.uavs.items():
                 self.rth_router.register_uav_lane(u_id, u_item.position_xy[1])
+            if self.separation_enforcer and self.airspace:
+                self.rth_router.separate_lanes()
         self.history.clear()
         self.all_events.clear()
         self.last_alloc_time = -999.0
@@ -545,6 +547,9 @@ class MissionRunner:
                 network_analysis=net_analysis,
                 flight_records=flight_records,
                 dt=self.scenario.dt,
+                clearance_m=(self.scenario.min_separation_m + self.separation_enforcer.numerical_safety_buffer_m
+                             if self.separation_enforcer and self.airspace else 0.0),
+                corridor_bounds_y=self.rth_router.corridor_bounds_y,
             )
             if replan_cmds:
                 res_replan = self.state_store.apply(replan_cmds)
@@ -736,8 +741,10 @@ class MissionRunner:
                             d_from_gcs = math.hypot(u.position_xy[0] - gcs_pos[0], u.position_xy[1] - gcs_pos[1])
                             if d_from_gcs > 15.0:
                                 rec = flight_recs.get(u.id)
-                                airborne_time = getattr(rec, "current_sortie_duration_s", 0.0) if rec else 0.0
-                                rem_sortie = max(0.0, 1200.0 - airborne_time)
+                                if not rec or not rec.is_airborne:
+                                    continue  # READY aircraft retain last sortie time until takeoff.
+                                rem_sortie = max(0.0, self.safety_assessor.max_sortie_duration_s
+                                                 - rec.current_sortie_duration_s)
                                 is_at_staging = math.hypot(u.position_xy[0] - 0.0, u.position_xy[1] - 500.0) < 15.0
                                 if is_at_staging or rem_sortie < 300.0 or u.battery_percent < 70.0:
                                     idle_recycle_cmds.append(

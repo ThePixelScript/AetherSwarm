@@ -145,26 +145,35 @@ def benchmark(path, trace=None):
     previous = runner.initial_snapshot
     connected = longest = outage = empty = 0
     speed_errors = physics_errors = landing_jumps = swaps = 0
-    peak_speed = 0.0
+    peak_speed = physics_peak = landing_peak = landing_snap = 0.0
     swept = air_swept = float("inf")
     attempts = set()
     for _ in range(runner.scenario.max_ticks):
         step = runner.step()
         snap = step.snapshot
         net = runner.comm_analyzer.analyze(snap)
-        eligible = {k for k, u in snap.uavs.items()
-                    if u.active and u.sortie_state.name not in ("LANDED", "RECHARGING")}
+        eligible = {k for k, rec in runner.safety_assessor.report.uav_flight_records.items()
+                    if rec.is_airborne and snap.uavs[k].active}
         missing = eligible.difference(net.connected_uav_ids)
         empty += not eligible
-        connected += not missing
+        connected += bool(eligible) and not missing
         outage = outage + 1 if missing else 0
         longest = max(longest, outage)
         landings = {e.entity_id for e in step.events if e.event_type.name == "UAV_LANDED"}
+        ends = {}
         for cmd in step.applied_commands:
             if isinstance(cmd, StepPhysicsCommand):
-                physics_errors += dist((0, 0), cmd.new_velocity_xy) > runner.scenario.speed_limit + 1e-6
+                ends[cmd.uav_id] = cmd.new_position_xy
+                velocity = dist((0, 0), cmd.new_velocity_xy)
+                physics_peak = max(physics_peak, velocity)
+                physics_errors += velocity > runner.scenario.speed_limit + 1e-6
         for uid, uav in snap.uavs.items():
-            speed = dist(previous.uavs[uid].position_xy, uav.position_xy) / runner.scenario.dt
+            start = previous.uavs[uid].position_xy
+            displacement = dist(start, uav.position_xy)
+            if uid in landings:
+                landing_peak = max(landing_peak, displacement)
+                landing_snap = max(landing_snap, dist(ends.get(uid, start), uav.position_xy))
+            speed = displacement / runner.scenario.dt
             speed_errors += speed > runner.scenario.speed_limit + 1e-6
             landing_jumps += uid in landings and speed > runner.scenario.speed_limit + 1e-6
             peak_speed = max(peak_speed, speed)
@@ -182,7 +191,10 @@ def benchmark(path, trace=None):
         for uid, h in manager._pending_single_handoffs.items():
             attempts.add((uid, h["start_time"], h["replacement_id"]))
         if trace:
-            print(json.dumps(observation(runner, step, net)), file=trace)
+            row = observation(runner, step, net)
+            row.update(airborne=sorted(eligible), physics_end=ends, swept_m=minimum,
+                       airborne_swept_m=air_minimum)
+            print(json.dumps(row), file=trace)
 
     metrics = runner.run(max_ticks=0).metrics_report  # Aggregate the existing history only.
     safety = runner.safety_assessor.report
@@ -194,6 +206,9 @@ def benchmark(path, trace=None):
         "delivered": metrics.reports_delivered, "misses": metrics.reports_deadline_exceeded,
         "min_m": safety.min_observed_separation_m, "separation": safety.separation_violations_count,
         "geofence": safety.geofence_violations_count, "speed": speed_errors, "peak_mps": peak_speed,
+        "air_ticks": snap.simulation_tick - empty, "physics_peak_mps": physics_peak,
+        "landing_peak_m": landing_peak, "landing_snap_m": landing_snap,
+        "recoveries": manager.relay_chain_recoveries, "violations": Counter(v.violation_type for v in safety.violations),
         "landing_jumps": landing_jumps, "physics_speed": physics_errors,
         "endurance": safety.flight_duration_violations_count, "max_s": safety.max_observed_sortie_duration_s,
         "battery": safety.battery_exhaustions_count, "swaps": swaps, "pending_attempts": sorted(attempts),

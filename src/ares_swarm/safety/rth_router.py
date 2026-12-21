@@ -49,6 +49,20 @@ class RTHRouter:
             clamped_y = staging_y
         self.uav_rth_lanes[uav_id] = clamped_y
 
+    def separate_lanes(self) -> None:
+        """Resolve collisions introduced by clamping staging rows to the corridor."""
+        lanes = self.uav_rth_lanes
+        order = sorted(lanes, key=lambda k: (lanes[k], k))
+        spacing = self.min_separation_m
+        if all(lanes[b] - lanes[a] >= spacing for a, b in zip(order, order[1:])):
+            return
+        low, high = self.corridor_bounds_y
+        span = (len(order) - 1) * spacing
+        if span <= high - low - 20:
+            start = (low + high - span) / 2
+            for i, uid in enumerate(order):
+                lanes[uid] = start + i * spacing
+
     def get_rth_lane_y(self, uav: UAVState, snapshot: Optional[StateSnapshot] = None) -> float:
         """Get or compute deterministic RTH Y-lane for a UAV."""
         if uav.id in self.uav_rth_lanes:
@@ -84,7 +98,10 @@ class RTHRouter:
             portal_y = max(440.0, min(560.0, lane_y))
             return (0.0, portal_y)
         else:
-            # Phase 2: In corridor or staging area, target staging pad at x = gcs_x on dedicated Y lane
+            # Align before entering the adjacent pads' clearance circles.
+            if (self.gcs_position[0] < -1 and x_curr <= self.gcs_position[0] + 25.0
+                    and abs(uav.position_xy[1] - lane_y) > 1e-9):
+                return (x_curr, lane_y)
             return (self.gcs_position[0], lane_y)
 
     def step(
@@ -124,7 +141,8 @@ class RTHRouter:
                         BeginLandingCommand(source_tick=tick, uav_id=uav.id)
                     )
 
-            if dist_to_pad <= 1.0 or (self.gcs_position[0] < -1.0 and curr_x <= self.gcs_position[0] + 1.0 and abs(curr_y - lane_y) <= 1.0):
+            # Let kinematics fly the final residual, even when it costs another tick.
+            if dist_to_pad <= 1e-9:
                 commands.append(
                     CompleteRTHCommand(source_tick=tick, uav_id=uav.id)
                 )

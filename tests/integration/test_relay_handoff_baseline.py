@@ -36,21 +36,19 @@ def test_warm_swap_verified_before_release_and_safe_through_landing():
     assert rows[1128]["chains"]["audit"]["relays"] == ["U", "P"]
     assert [e[0] for e in rows[1128]["events"] if e[1] == "I"] == [
         "RELAY_HANDOFF", "RELAY_RELEASED", "RTH_TRIGGERED"]
-    assert rows[1166]["rth"]["I"] == "COMPLETE"
-    assert rows[1166]["xy"]["I"] == (-75, 500)
-    assert rows[1166]["progress_s"] > before["progress_s"]
-    for t in range(1124, 1167):
+    assert rows[1166]["rth"]["I"] == "ACTIVE"
+    assert rows[1166]["xy"]["I"][1] == 500  # Aligned with the lane before touchdown.
+    assert 0 < dist(rows[1166]["xy"]["I"], (-75, 500)) <= 5
+    assert rows[1167]["rth"]["I"] == "COMPLETE"
+    assert rows[1167]["xy"]["I"] == (-75, 500)
+    assert ("UAV_LANDED", "I") in [e[:2] for e in rows[1167]["events"]]
+    assert rows[1167]["progress_s"] > before["progress_s"]
+    for t in range(1124, 1168):
         r = rows[t]
-        assert r["swept_m"] >= 20 - EPS and "D" in r["connected"]
+        assert r["swept_m"] >= 20 and "D" in r["connected"]
         assert r["physics_peak_mps"] <= 5 + EPS
         for k in "IUDP":
-            displacement = dist(r["xy"][k], rows[t - 1]["xy"][k])
-            if k == "I" and t == 1166:
-                # Stage-1 landing snaps the final sub-metre residual to the pad.
-                assert displacement <= 6 + EPS
-                assert ("UAV_LANDED", "I") in [e[:2] for e in r["events"]]
-            else:
-                assert displacement <= 5 + EPS
+            assert dist(r["xy"][k], rows[t - 1]["xy"][k]) <= 5 + EPS
         assert all(runner.airspace.is_in_authorized_union(p) for p in r["xy"].values())
         assert not r["rejections"]
     assert not rows[1799]["violations"]
@@ -73,6 +71,15 @@ def test_failed_relay_dispatch_is_not_recovery():
     assert any(name == "COMMUNICATION_REPLAN" for name, _, _ in rows[1110]["events"])
     assert "audit" not in rows[1110]["chains"]
     assert not any(r["recoveries"] or r["swaps"] for r in rows.values())
+    # Emergency connectivity while returning is distinct from task recovery.
+    assert [r["t"] for r in rows.values() if "D" not in r["connected"]
+            and r["rth"]["D"] == "ACTIVE"] == list(range(1110, 1126))
+    assert ["D", "U"] in rows[1126]["active_links"]
+    assert ["U", "gcs"] in rows[1126]["active_links"]
+    assert ["D", "gcs"] in rows[1146]["active_links"]
+    assert rows[1146]["rth"]["U"] == "NONE" and rows[1147]["rth"]["U"] == "ACTIVE"
+    assert all(rows[1170]["rth"][k] == "COMPLETE" for k in "UD")
+    assert min(rows[t]["swept_m"] for t in range(1110, 1165) if rows[t]["swept_m"]) >= 20
 
 
 @pytest.mark.parametrize("fault", ["replacement", "link", "arrival_link"])
@@ -169,6 +176,32 @@ def test_egress_declined_when_pad_approach_is_obstructed():
     guard = replace(guard, snapshot=blocked, net=runner.comm_analyzer.analyze(blocked))
     assert guard.choose(chain, 1, (), pending) is None
     assert runner.state_store.snapshot() == snap
+
+
+def test_seed_5001_ingress_and_redeployment():
+    runner = audit["MissionRunner"](Path(__file__).resolve().parents[2] / "scenarios/random_seed_5001.yaml")
+    crossed = recharged = relaunched = False
+    for t in range(runner.scenario.max_ticks):
+        step = runner.step()
+        uavs = step.snapshot.uavs
+        if t == 572:
+            assert dist(uavs["uav_5"].position_xy, (0, 500)) < 20
+            assert uavs["uav_1"].position_xy[0] < 0
+        if 572 < t < 650 and uavs["uav_1"].position_xy[0] > 0:
+            crossed = True
+        if t == 750:
+            assert crossed and step.snapshot.tasks["poi_04"].status.name == "COMPLETE"
+        rec = runner.safety_assessor.report.uav_flight_records["uav_6"]
+        if uavs["uav_6"].sortie_state.name == "READY" and rec.current_sortie_duration_s > 900:
+            recharged = True
+        if recharged:
+            if rec.is_airborne:
+                assert rec.current_sortie_duration_s < 1
+                relaunched = True
+                break
+            assert uavs["uav_6"].rth_state.name == "NONE"
+    assert recharged and relaunched
+    assert not runner.safety_assessor.report.violations
 
 
 def test_symmetric_endpoint_grid_matches_bound():

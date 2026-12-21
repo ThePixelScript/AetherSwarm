@@ -31,21 +31,13 @@ def min_continuous_separation(
     b = 2.0 * (r0_x * v_rel_x + r0_y * v_rel_y)
     c = r0_x**2 + r0_y**2
 
-    if a < 1e-12:
+    if a == 0.0:
         return math.sqrt(max(0.0, c))
 
     t_star = -b / (2.0 * a)
 
-    # Evaluate candidate extrema: endpoints and interior vertex (if within (0, dt))
-    d0_sq = c
-    d_dt_sq = a * dt**2 + b * dt + c
-    min_sq = min(d0_sq, d_dt_sq)
-
-    if 0.0 < t_star < dt:
-        vertex_sq = c - (b**2) / (4.0 * a)
-        min_sq = min(min_sq, vertex_sq)
-
-    return math.sqrt(max(0.0, min_sq))
+    t = min(dt, max(0.0, t_star))
+    return math.hypot(r0_x + t * v_rel_x, r0_y + t * v_rel_y)
 
 
 class SeparationEnforcer:
@@ -153,16 +145,16 @@ class SeparationEnforcer:
         moving_uavs: List[UAVState] = []
         static_obstacles: List[Tuple[str, Tuple[float, float]]] = []
 
+        parked = set()
         for uav_id in sorted(all_uavs):
             uav = all_uavs[uav_id]
-            if not uav.active or uav.failure_state == FailureState.FAILED:
-                # Landed UAVs at GCS are exempt from airborne separation
-                if not self.is_landed_at_gcs(uav, airspace):
-                    # Failed in-flight UAV is a static obstacle
+            if self.is_landed_at_gcs(uav, airspace):
+                if airspace is not None:
+                    parked.add(uav.id)
                     static_obstacles.append((uav.id, uav.position_xy))
                 continue
-
-            if self.is_landed_at_gcs(uav, airspace):
+            if not uav.active or uav.failure_state == FailureState.FAILED:
+                static_obstacles.append((uav.id, uav.position_xy))
                 continue
 
             if uav.target_position is None:
@@ -247,8 +239,13 @@ class SeparationEnforcer:
                         dt,
                     )
                     d_init = math.hypot(uav.position_xy[0] - obs_p[0], uav.position_xy[1] - obs_p[1])
-                    pair_thresh = safe_dist_threshold if d_init >= safe_dist_threshold else (self.min_separation_m if d_init >= self.min_separation_m else d_init)
-                    if sep < pair_thresh - EPSILON:
+                    # Spend numerical tolerance only out of the extra buffer. Never
+                    # allow EPSILON of cumulative closure at the hard limit.
+                    pair_thresh = min(d_init, self.min_separation_m)
+                    # Adjacent pads may be exactly one minimum separation apart.
+                    if d_init >= safe_dist_threshold and obs_id not in parked:
+                        pair_thresh = max(pair_thresh, safe_dist_threshold - EPSILON)
+                    if sep < pair_thresh:
                         return False, obs_id, sep
                     if sep < worst_min_sep:
                         worst_min_sep = sep

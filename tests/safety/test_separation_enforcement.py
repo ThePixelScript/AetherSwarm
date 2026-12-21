@@ -47,6 +47,32 @@ def _make_snapshot(
     )
 
 
+def test_hard_limit_and_small_relative_motion():
+    # Historical seed 2026, step 1219. Closest approach is inside the tick.
+    p, q = (-3.074743331418019, 494.977263483858), (6.504436173735565, 512.5340080861728)
+    v, w = (-4.988071054283844, -0.3451769943314), (-3.279995211879335, -1.2778254974769)
+    assert min_continuous_separation(p, v, q, w, 1) == pytest.approx(19.99999802587, rel=0, abs=1e-10)
+    assert min_continuous_separation((0, 0), (5e-7, 0), (20, 0), (0, 0), 1) < 20
+
+    moving = UAVState("a", position_xy=(100, 100), target_position=(105, 100))
+    peer = UAVState("b", position_xy=(120, 100))
+    steps, _ = SeparationEnforcer().enforce_step(_make_snapshot({"a": moving, "b": peer}), 5, 1, 1, 0)
+    end = next(c.new_position_xy for c in steps if c.uav_id == "a")
+    assert math.dist(end, peer.position_xy) >= 20
+
+
+def test_challenge_approach_clears_parked_neighbor():
+    # Seed 5001 previously cut through a parked READY aircraft's clearance circle.
+    moving = UAVState("a", position_xy=(-55, 445), target_position=(-75, 430),
+                      rth_state=RTHState.ACTIVE)
+    peer = UAVState("b", position_xy=(-75, 450))
+    steps, _ = SeparationEnforcer().enforce_step(
+        _make_snapshot({"a": moving, "b": peer}), 5, 1, 1, 0, airspace=ChallengeAirspace())
+    step = next(c for c in steps if c.uav_id == "a")
+    assert min_continuous_separation(moving.position_xy, step.new_velocity_xy,
+                                     peer.position_xy, (0, 0), 1) >= 20
+
+
 # --- Test A: Clear parallel flight ---
 def test_a_clear_parallel_flight():
     """Test A: Parallel non-conflicting flight maintains nominal step with zero interventions."""

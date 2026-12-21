@@ -340,3 +340,87 @@ minimum including parked fell from 19.825 m to 14.296 m as returning
 idle recharge loop (`uav_6` READY at 1715, 2017, 2319 and 2621) persist.
 The controlled warm swap demonstrates a limited simulation result. It gives
 no general safety assurance or full-mission completion improvement.
+
+## Phase 6C | Baseline reliability
+
+Source `2723ecf6ecf2377d6d9652348c4115384ca169da`. To repeat the paired
+runs, use the Phase 6B reproduction block with that SHA, fresh sibling paths
+and the Phase 6C audit script for both trees. The three YAML hashes above
+are unchanged. Both pytest commands passed 483 tests each in separate clean index
+exports without the legacy fixture or a PYTHONPATH override. Compilation
+and whitespace checks passed. Traces stay outside Git.
+
+### Measurements
+
+Each row gives **6B to 6C**. The denominator counts post-step ticks with at
+least one active aircraft marked airborne by the safety assessor. All such
+aircraft must have Gamma routes to count the tick as connected. An empty
+tick ends an outage and is excluded. Each run lasted 2700 one-second ticks.
+
+| Seed | Connected / airborne | Empty | Longest outage (s) | Tasks / 10 | Detections / delivered / missed |
+|---|---|---|---|---|---|
+| 42 | 1936/1936 to 1941/1941 | 764 to 759 | 0 to 0 | 6 to 6 | 6/6/0 to 6/6/0 |
+| 2026 | 2403/2403 to 2050/2063 | 297 to 637 | 0 to 12 | 3 to 5 | 3/3/0 to 5/5/0 |
+| 5001 | 1229/1250 to 2165/2165 | 1450 to 535 | 20 to 0 | 0 to 2 | 0/0/0 to 2/2/0 |
+
+| Seed | Swept airborne (m) | Including parked (m) | Peak landing step (m) | Steps over 5 m | Max sortie (s) |
+|---|---|---|---|---|---|
+| 42 | 19.9999990 to 20.0000000 | 19.746 to 20 | 5.788 to 5 | 11 to 0 | 698 to 698 |
+| 2026 | 19.9999980 to 20.0000000 | 19.480 to 20 | 5.939 to 5 | 3 to 0 | 1163 to 1161 |
+| 5001 | 20.0049990 to 20.0000000 | 14.296 to 20 | 5.664 to 5 | 3 to 0 | 1166 to 1168 |
+
+Peak physics velocity was 5 m/s throughout. Consecutive-position peaks
+equaled the landing peaks. No post-physics landing displacement remained.
+All six runs had zero assessor violations, handoff attempts, swaps, verified
+recoveries or deadline misses. All eight finished grounded at base per run.
+Phase 6C READY/recharging counts were 3/5, 0/7 and 1/7. On 2026, the eighth
+aircraft retained ACTIVE status on its original pad after release at 2637.
+It never took off after the charge at 2513. **Connectivity regressed on
+2026.** After simultaneous returns at 2181, `uav_3` lost Gamma at 2202 and
+2205-2216. Guaranteeing coverage during fleet withdrawal would require
+coordinating returns under competing reserves, outside this change.
+
+### Causes and bounds
+
+- Completion rewrote position after a 1 m arrival check. Only physics now
+  moves the UAV. RTH requires arrival within 1e-9 m. Speed comparisons use
+  1e-6 m/s for floating point noise. Linear relative-motion projection on
+  2026 step 1219 confirms 19.99999802587 m for UAVs 4 and 5. Repeated 1e-6 m
+  slack could accumulate. Slack now comes only from the existing 5 mm
+  planning buffer. There is no sub-20 m acceptance for initially valid pairs.
+- Sweeps include landing segments before lifecycle updates. The broader
+  measure compares moving aircraft with every peer. Challenge airspace now
+  treats parked peers as obstacles. Adjacent pads need the full 20 m but
+  have no extra buffer. Obstacle checks alone stranded two returns in trial
+  runs. Aligning laterally at the 25 m approach and separating duplicate
+  clamped lanes resolved the observed cases. Narrow corridors with inadequate
+  lane capacity and initially overlapping aircraft remain unsupported.
+- Seed 5001's center portal was 7.60 m from a stationed relay. After 30 s
+  blocked near the entrance, try the task side then the opposite side within
+  corridor and RF limits. The timeout preserves a 27 s self-clearing case
+  on 42. This is a benchmark-informed heuristic. UAV 1 crossed at 607 and
+  completed poi_04 at 709. Interventions against UAV 5 over 572-1365 fell
+  from 794 to 28. Idle recycling now requires an airborne record. UAV 6
+  recharged at 1723 with 1152 s retained and flew again at 2248.
+- A shared relay cannot move outside another chain's 5 m readiness radius.
+  Release toward a task requires live chain edges and surveyor coverage by
+  that chain or GCS. A departing unrelated relay had masked a coverage gap.
+
+### Same controlled flights
+
+- Warm dispatch at 1124 and verified swap at 1128 persist. D stayed online.
+  Minimum swept clearance through first landing was 20.004999 m. Landing
+  moved from 1166 to 1167 and displacement from 5.089 to 4.641 m. Service
+  rose from 159 to 164 s. Pad dispatch remained infeasible, I landed at
+  1175, D missed one tick and service rose from 159 to 170 s.
+- Failure at 1110 still aborts service at 4 s. Keeping the surviving first
+  hop stationary until direct contact or safety RTH cut D's outage from
+  36 ticks to 16. At 180 m initial spacing with U fixed, D needs at least
+  16 s at 5 m/s to reach 100 m. The failed airframe blocks the straight
+  approach. Gamma restored D-U-GCS after 17 moves at 1126 and D-GCS at
+  1146. U started RTH at 1147. Both landed. The aborted mission earns no
+  recovery. Legacy recovery counters now require fresh active route edges.
+- No control completed a task or generated detections or reports. The
+  failure injection still produces 690 geofence records and one landing
+  location record for the inactive airframe. These results cover the
+  stated simulation cases only.
