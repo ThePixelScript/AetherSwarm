@@ -149,25 +149,31 @@ class HandoffGuard:
 
     def choose(self, chain, idx, reserved, pending=None):
         """Return (spare ID, target) or decline. Never substitute range for Gamma."""
+        plan, _ = self.choose_with_reason(chain, idx, reserved, pending=pending)
+        return plan
+
+    def choose_with_reason(self, chain, idx, reserved, pending=None):
+        """Return ((spare ID, target), None) or (None, deterministic_reason)."""
         snap, net, sc = self.snapshot, self.net, self.scenario
         if (sc.min_separation_m < 20 or sc.speed_limit <= 0 or not net or not net.network
                 or not net.gcs_id or net.snapshot_revision != snap.state_version):
-            return None
+            return None, "invalid_config_or_stale_net"
         path = [net.gcs_id, *chain.relay_ids, chain.surveyor_id]
         if any(not usable(snap.uavs.get(k)) or k not in net.connected_uav_ids for k in path[1:]):
-            return None
+            return None, "broken_chain_or_disconnected"
         if not all(self._link(a, b) for a, b in zip(path, path[1:])):
-            return None
+            return None, "broken_chain_or_disconnected"
         before, current, after = path[idx:idx + 3]
         inc = snap.uavs[current]
         if (inc.role != Role.RELAY or inc.assigned_task_id
                 or dist(inc.position_xy, chain.station_positions[idx]) > 1):
-            return None
+            return None, "incumbent_off_station_or_role"
         up, down = self._position(before), self._position(after)
         hard = sc.communication.max_range
         radius = min(0.95 * hard, hard - self.config.handoff_rf_margin_m)
         clearance = max(20, sc.min_separation_m) + self.config.handoff_clearance_m
         options = []
+        last_reason = "no_connected_idle_spare"
         for spare in snap.uavs.values():
             if not usable(spare) or spare.assigned_task_id or spare.id not in net.connected_uav_ids:
                 continue
@@ -181,23 +187,32 @@ class HandoffGuard:
                 points = offset_points(up, inc.position_xy, down, clearance)
             for point in points:
                 if max(dist(point, up), dist(point, down)) > radius:
+                    last_reason = "rf_margin_exceeded"
                     continue
                 travel = dist(spare.position_xy, point)
                 wait = max(1, ceil(travel / (sc.speed_limit * sc.dt))) * sc.dt
                 if not self._reserve(inc, inc.position_xy, 0, wait):
+                    last_reason = "insufficient_incumbent_reserve"
                     continue
                 if not self._reserve(spare, point, travel, wait + self.config.min_operational_time_s):
+                    last_reason = "insufficient_spare_reserve"
                     continue
                 if not self._clear(spare, point, clearance):
+                    last_reason = "approach_path_blocked"
                     continue
                 # Missing in-range links include topology degradation during approach.
                 if any(dist(spare.position_xy, self._position(k)) <= hard and not self._link(spare.id, k)
                        for k in (before, after)):
+                    last_reason = "link_degraded"
                     continue
                 if travel <= 1 and (max(dist(spare.position_xy, p) for p in (up, down)) > radius
                                     or not all(self._link(spare.id, k) for k in (before, after))):
+                    last_reason = "link_not_verified_at_arrival"
                     continue
                 if pending and travel <= 1 and not self._egress(inc, spare, point):
+                    last_reason = "egress_replay_unsafe"
                     continue
                 options.append((travel, spare.id, point))
-        return min(options)[1:] if options else None
+        if options:
+            return min(options)[1:], None
+        return None, last_reason

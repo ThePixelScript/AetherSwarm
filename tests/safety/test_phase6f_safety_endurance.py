@@ -1,13 +1,16 @@
 """Deterministic Phase 6F regression tests for safety, geofence, endurance, and N=13 staging."""
 from __future__ import annotations
 
+from itertools import combinations
 import math
 from pathlib import Path
 from types import MappingProxyType
 
 import pytest
 
-from ares_swarm.core.commands import StartRTHCommand
+from ares_swarm.autonomy.handoff import HandoffGuard
+from ares_swarm.autonomy.relay_manager import DynamicRelayManager, RelayChain, RelayManagementConfig
+from ares_swarm.core.commands import StartRTHCommand, StepPhysicsCommand
 from ares_swarm.core.enums import Role, RTHState, SortieState
 from ares_swarm.core.models import StateSnapshot, UAVState
 from ares_swarm.safety.airspace import ChallengeAirspace, FlightPhase
@@ -201,6 +204,30 @@ def test_safety_assessor_uses_lane_route_and_reports_infeasible_rth():
     assert any(v.violation_type == "FLIGHT_DURATION" and v.entity_ids == ("u2",) for v in viols)
 
 
+def _swept_step_min(runner: MissionRunner, previous: StateSnapshot, step) -> tuple[float | None, float | None]:
+    """Minimum continuous swept separation over linear StepPhysicsCommand segments."""
+    starts = {k: u.position_xy for k, u in previous.uavs.items()}
+    ends = dict(starts)
+    for cmd in step.applied_commands:
+        if isinstance(cmd, StepPhysicsCommand):
+            ends[cmd.uav_id] = cmd.new_position_xy
+    delta = {k: (ends[k][0] - starts[k][0], ends[k][1] - starts[k][1]) for k in starts}
+    flying = {
+        k for k, rec in runner.safety_assessor.report.uav_flight_records.items()
+        if rec.is_airborne
+    }
+    flying.update(e.entity_id for e in step.events if e.event_type.name == "UAV_LANDED")
+    moving: list[float] = []
+    airborne: list[float] = []
+    for a, b in combinations(starts, 2):
+        val = min_continuous_separation(starts[a], delta[a], starts[b], delta[b], 1.0)
+        if any(delta[a]) or any(delta[b]):
+            moving.append(val)
+        if a in flying and b in flying:
+            airborne.append(val)
+    return min(moving, default=None), min(airborne, default=None)
+
+
 def test_simultaneous_returns_no_spare_six_uavs():
     """Six simultaneous RTH returns with no spare relays preserve >=20m separation and geofence."""
     gcs = (-75.0, 500.0)
@@ -250,9 +277,18 @@ def test_simultaneous_returns_no_spare_six_uavs():
         runner.rth_router.register_uav_lane(f"uav_{i + 1}", 450.0 + i * 20.0)
     snap0 = runner.state_store.snapshot()
     runner.state_store.apply([StartRTHCommand(0, f"uav_{i + 1}") for i in range(6)])
+    min_swept_all = min_swept_air = float("inf")
     for _ in range(200):
-        runner.step()
+        prev = runner.state_store.snapshot()
+        step = runner.step()
+        m_all, m_air = _swept_step_min(runner, prev, step)
+        if m_all is not None:
+            min_swept_all = min(min_swept_all, m_all)
+        if m_air is not None:
+            min_swept_air = min(min_swept_air, m_air)
     final = runner.state_store.snapshot()
+    assert min_swept_all >= 20.0 - 1e-9
+    assert min_swept_air >= 20.0 - 1e-9
     assert runner.safety_assessor.report.separation_violations_count == 0
     assert runner.safety_assessor.report.geofence_violations_count == 0
     assert all(u.rth_state == RTHState.COMPLETE for u in final.uavs.values())
@@ -294,7 +330,67 @@ def test_saved_6e_corridor_escape_scenario_zero_geofence():
 
     built = bg.build_scenario("corner_biased", 5, "hidden", 20170, "holdout")
     runner = MissionRunner(built["scenario_dict"])
-    runner.run()
+    min_swept_all = min_swept_air = float("inf")
+    for _ in range(runner.scenario.max_ticks):
+        prev = runner.state_store.snapshot()
+        step = runner.step()
+        m_all, m_air = _swept_step_min(runner, prev, step)
+        if m_all is not None:
+            min_swept_all = min(min_swept_all, m_all)
+        if m_air is not None:
+            min_swept_air = min(min_swept_air, m_air)
     rep = runner.safety_assessor.report
+    assert min_swept_all >= 20.0 - 1e-9
+    assert min_swept_air >= 20.0 - 1e-9
     assert rep.geofence_violations_count == 0
     assert rep.separation_violations_count == 0
+
+
+def test_handoff_guard_choose_with_reason_and_manager_reset():
+    """Verify deterministic admission rejection reasons and full counter reset."""
+    mgr = DynamicRelayManager()
+    mgr.handoff_eligible_events = 3
+    mgr.handoff_rejections = 2
+    mgr.handoff_rejection_reasons["no_connected_idle_spare"] = 2
+    mgr.handoff_dispatches = 1
+    mgr.handoff_completions = 1
+    mgr.handoff_aborts = 1
+    mgr.handoff_abort_reasons["replacement_aborted"] = 1
+    mgr.reset()
+    assert mgr.handoff_eligible_events == 0
+    assert mgr.handoff_rejections == 0
+    assert mgr.handoff_rejection_reasons == {}
+    assert mgr.handoff_dispatches == 0
+    assert mgr.handoff_completions == 0
+    assert mgr.handoff_aborts == 0
+    assert mgr.handoff_abort_reasons == {}
+
+    snap = _snap(
+        {"I": UAVState(id="I", position_xy=(105.0, 500.0), role=Role.RELAY, active=True)},
+        tick=1,
+    )
+    sc = ScenarioConfig(
+        name="reason_check",
+        seed=1,
+        dt=1.0,
+        speed_limit=5.0,
+        duration=100.0,
+        max_ticks=100,
+        gcs_position=(-75.0, 500.0),
+        communication=CommunicationConfig(max_range=100.0),
+        uavs=(),
+        tasks=(),
+    )
+    guard = HandoffGuard(sc, SafetyAssessor(), RTHRouter(), RelayManagementConfig(), snap, None)
+    chain = RelayChain(
+        chain_id="c1",
+        task_id="t1",
+        surveyor_id="D",
+        relay_ids=["I"],
+        station_positions=[(105.0, 500.0)],
+        created_tick=0,
+        created_time=0.0,
+    )
+    plan, reason = guard.choose_with_reason(chain, 0, ())
+    assert plan is None
+    assert reason == "invalid_config_or_stale_net"

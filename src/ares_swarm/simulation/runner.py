@@ -192,6 +192,13 @@ class MissionResult:
                 "relay_handoffs": self.relay_manager.relay_handoffs,
                 "relay_losses": self.relay_manager.relay_losses,
                 "relay_recovery_successes": self.relay_manager.relay_recovery_successes,
+                "handoff_eligible_events": self.relay_manager.handoff_eligible_events,
+                "handoff_rejections": self.relay_manager.handoff_rejections,
+                "handoff_rejection_reasons": dict(self.relay_manager.handoff_rejection_reasons),
+                "handoff_dispatches": self.relay_manager.handoff_dispatches,
+                "handoff_completions": self.relay_manager.handoff_completions,
+                "handoff_aborts": self.relay_manager.handoff_aborts,
+                "handoff_abort_reasons": dict(self.relay_manager.handoff_abort_reasons),
                 "connected_time_before_handoff": round(self.relay_manager.connected_time_before_handoff, 2),
                 "connected_time_after_handoff": round(self.relay_manager.connected_time_after_handoff, 2),
                 "network_reconfiguration_time_s": (

@@ -6,7 +6,13 @@ identical, deterministic, fixed-seed 2700-tick missions covering:
   - Spatial profiles: near_gcs, full_arena, corner_biased, clustered
   - Fleet sizes: 5, 8, 10, 13
   - Visibility profiles: known (10 known), hidden (5 known + 5..7 hidden/emerging)
-  - Disjoint splits: eval (3 seeds/cell = 96) and holdout (1 seed/cell = 32)
+  - Disjoint splits: eval (3 seeds/cell = 96), inspected_holdout (legacy 20000..20310,
+    1 seed/cell = 32), and optional reserved final_test (30000..30310, untouched).
+  - Corridor configs reported separately: orig_400_600 (N=5,8,10) vs widened_360_640 (N=13).
+
+Use --manifest <path> to compare versions on an exact frozen manifest (verified by SHA-256).
+For comparing future handoff policies, point --tree-a and --tree-b at the same corrected
+safety core so safety-core changes are never confounded with handoff-policy changes.
 
 Each worker runs in a clean child Python process with PYTHONPATH pinned to the
 target tree's src directory so trees never cross-contaminate imports. Raw traces
@@ -348,8 +354,12 @@ def build_scenario(
     }
 
 
-def build_manifest(eval_reps: int = 3, holdout_reps: int = 1) -> list[dict[str, Any]]:
-    """Build deterministic unseen benchmark matrix (default: 4x4x2x4 = 128 scenarios)."""
+def build_manifest(
+    eval_reps: int = 3,
+    holdout_reps: int = 1,
+    holdout_split: str = "inspected_holdout",
+) -> list[dict[str, Any]]:
+    """Build deterministic benchmark matrix (default: 4x4x2x4 = 128 scenarios)."""
     entries: list[dict[str, Any]] = []
     cell_idx = 0
     for spatial in SPATIAL_PROFILES:
@@ -360,9 +370,67 @@ def build_manifest(eval_reps: int = 3, holdout_reps: int = 1) -> list[dict[str, 
                     entries.append(build_scenario(spatial, fleet_size, visibility, seed, "eval"))
                 for rep in range(holdout_reps):
                     seed = 20000 + cell_idx * 10 + rep
-                    entries.append(build_scenario(spatial, fleet_size, visibility, seed, "holdout"))
+                    entries.append(build_scenario(spatial, fleet_size, visibility, seed, holdout_split))
                 cell_idx += 1
     return entries
+
+
+def build_reserved_final_test_manifest(reps: int = 1) -> list[dict[str, Any]]:
+    """Generate untouched final-test seed metadata (seeds 30000..30310, 1/cell = 32).
+
+    Do NOT execute, inspect outcomes of, or tune policies on these seeds during development.
+    """
+    entries: list[dict[str, Any]] = []
+    cell_idx = 0
+    for spatial in SPATIAL_PROFILES:
+        for fleet_size in FLEET_SIZES:
+            for visibility in VISIBILITY_PROFILES:
+                for rep in range(reps):
+                    seed = 30000 + cell_idx * 10 + rep
+                    entries.append(build_scenario(spatial, fleet_size, visibility, seed, "final_test_reserved"))
+                cell_idx += 1
+    return entries
+
+
+def load_frozen_manifest(manifest_path: Path) -> list[dict[str, Any]]:
+    """Load a saved manifest JSON and verify each scenario's SHA-256."""
+    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, list) or not raw:
+        raise ValueError(f"Expected non-empty manifest list in {manifest_path}")
+    entries: list[dict[str, Any]] = []
+    for item in raw:
+        if "scenario_dict" in item:
+            sd = item["scenario_dict"]
+            canonical = json.dumps(sd, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            recomputed_sha = sha256(canonical).hexdigest()
+            expected_sha = item.get("scenario_sha256")
+            if expected_sha and recomputed_sha != expected_sha:
+                raise ValueError(f"SHA mismatch for {item.get('scenario_id')}: {recomputed_sha} != {expected_sha}")
+            entries.append(item)
+        else:
+            rebuilt = build_scenario(
+                item["spatial"],
+                int(item["fleet_size"]),
+                item["visibility"],
+                int(item["seed"]),
+                item["split"],
+            )
+            if item.get("scenario_sha256") and rebuilt["scenario_sha256"] != item["scenario_sha256"]:
+                raise ValueError(
+                    f"SHA mismatch for {item.get('scenario_id')}: "
+                    f"{rebuilt['scenario_sha256']} != {item['scenario_sha256']}"
+                )
+            entries.append(rebuilt)
+    return entries
+
+
+def _corridor_key(entry: dict[str, Any]) -> str:
+    cor_y = entry.get("generator_params", {}).get("corridor_bounds_y")
+    if cor_y == [400.0, 600.0]:
+        return "orig_400_600"
+    if cor_y == [360.0, 640.0]:
+        return "widened_360_640"
+    return f"other_{cor_y}"
 
 
 # Executed inside a fresh child Python process with PYTHONPATH pinned to one tree's src/.
@@ -541,6 +609,13 @@ try:
         "recharges": metrics.recharge_count,
         "handoff_attempts": len(attempts),
         "handoff_swaps": swaps,
+        "handoff_eligible_events": getattr(manager, "handoff_eligible_events", 0) if manager is not None else 0,
+        "handoff_rejections": getattr(manager, "handoff_rejections", 0) if manager is not None else 0,
+        "handoff_rejection_reasons": dict(getattr(manager, "handoff_rejection_reasons", {})) if manager is not None else {},
+        "handoff_dispatches": getattr(manager, "handoff_dispatches", 0) if manager is not None else 0,
+        "handoff_completions": getattr(manager, "handoff_completions", 0) if manager is not None else 0,
+        "handoff_aborts": getattr(manager, "handoff_aborts", 0) if manager is not None else 0,
+        "handoff_abort_reasons": dict(getattr(manager, "handoff_abort_reasons", {})) if manager is not None else {},
         "rejected_swaps": sum(
             isinstance(rej.command, HandoffRelayCommand)
             for step in runner.history for rej in step.rejected_commands
@@ -728,6 +803,13 @@ def _paired_summary(
             "return_support_uav_ticks": sum(r["return_support_uav_ticks"] for r in rs),
             "handoff_attempts": sum(r["handoff_attempts"] for r in rs),
             "handoff_swaps": sum(r["handoff_swaps"] for r in rs),
+            "handoff_eligible_events": sum(r.get("handoff_eligible_events", 0) for r in rs),
+            "handoff_rejections": sum(r.get("handoff_rejections", 0) for r in rs),
+            "handoff_rejection_reasons": dict(sum((Counter(r.get("handoff_rejection_reasons", {})) for r in rs), Counter())),
+            "handoff_dispatches": sum(r.get("handoff_dispatches", 0) for r in rs),
+            "handoff_completions": sum(r.get("handoff_completions", 0) for r in rs),
+            "handoff_aborts": sum(r.get("handoff_aborts", 0) for r in rs),
+            "handoff_abort_reasons": dict(sum((Counter(r.get("handoff_abort_reasons", {})) for r in rs), Counter())),
             "rejected_swaps": sum(r["rejected_swaps"] for r in rs),
             "chain_failures": sum(r["chain_failures"] for r in rs),
             "relay_losses": sum(r["relay_losses"] for r in rs),
@@ -754,9 +836,15 @@ def summarize(
         (m, results[(m["scenario_id"], label_a)], results[(m["scenario_id"], label_b)])
         for m in manifest
     ]
+    splits_present = tuple(dict.fromkeys(m["split"] for m in manifest))
     by_split = {
         sp: _paired_summary([p for p in pairs if p[0]["split"] == sp], label_a, label_b)
-        for sp in ("eval", "holdout")
+        for sp in splits_present
+    }
+    corridors_present = tuple(dict.fromkeys(_corridor_key(m) for m in manifest))
+    by_corridor = {
+        ck: _paired_summary([p for p in pairs if _corridor_key(p[0]) == ck], label_a, label_b)
+        for ck in corridors_present
     }
     by_spatial = {
         sp: _paired_summary([p for p in pairs if p[0]["spatial"] == sp], label_a, label_b)
@@ -843,6 +931,12 @@ def summarize(
         "failed_runs": failed_runs,
         "overall": _paired_summary(pairs, label_a, label_b),
         "by_split": by_split,
+        "by_split_note": (
+            "Legacy seeds 20000..20310 ('holdout' / 'inspected_holdout') have been inspected "
+            "during Phase 6E/6F analysis and are no longer a blind holdout. "
+            "Use seeds 30000..30310 ('final_test_reserved') only once at final evaluation."
+        ),
+        "by_corridor": by_corridor,
         "by_spatial": by_spatial,
         "by_fleet": by_fleet,
         "by_visibility": by_vis,
@@ -861,18 +955,33 @@ def summarize(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tree-a", type=Path, required=True, help="Baseline checkout root (contains src/)")
+    parser.add_argument("--tree-a", type=Path, help="Baseline checkout root (contains src/)")
     parser.add_argument("--label-a", type=str, default="6C")
-    parser.add_argument("--sha-a", type=str, required=True)
-    parser.add_argument("--tree-b", type=Path, required=True, help="Candidate checkout root (contains src/)")
+    parser.add_argument("--sha-a", type=str, help="Git SHA label for tree-a")
+    parser.add_argument("--tree-b", type=Path, help="Candidate checkout root (contains src/)")
     parser.add_argument("--label-b", type=str, default="6D")
-    parser.add_argument("--sha-b", type=str, required=True)
-    parser.add_argument("--output-dir", type=Path, required=True, help="Directory outside the repo for artifacts")
+    parser.add_argument("--sha-b", type=str, help="Git SHA label for tree-b")
+    parser.add_argument("--output-dir", type=Path, help="Directory outside the repo for artifacts")
+    parser.add_argument("--manifest", type=Path, default=None, help="Frozen manifest JSON to replay (SHA-256 verified)")
+    parser.add_argument("--reserve-final-test", type=Path, default=None, help="Write untouched final_test_reserved seed manifest (30000..30310) without executing scenarios")
     parser.add_argument("--eval-reps", type=int, default=3)
     parser.add_argument("--holdout-reps", type=int, default=1)
     parser.add_argument("--workers", type=int, default=min(os.cpu_count() or 4, 10))
     parser.add_argument("--python", type=str, default=sys.executable)
     args = parser.parse_args()
+
+    if args.reserve_final_test is not None:
+        reserve_path = args.reserve_final_test.resolve()
+        reserved_entries = build_reserved_final_test_manifest(reps=1)
+        reserved_meta = [{k: v for k, v in m.items() if k != "scenario_dict"} for m in reserved_entries]
+        reserve_path.parent.mkdir(parents=True, exist_ok=True)
+        reserve_path.write_text(json.dumps(reserved_meta, indent=2) + "\n", encoding="utf-8")
+        print(f"Wrote {len(reserved_meta)} reserved final_test metadata entries (not executed) to {reserve_path}")
+        return 0
+
+    for req_name in ("tree_a", "sha_a", "tree_b", "sha_b", "output_dir"):
+        if getattr(args, req_name) is None:
+            parser.error(f"--{req_name.replace('_', '-')} is required unless --reserve-final-test is set")
 
     out_dir = args.output_dir.resolve()
     if out_dir.is_relative_to(REPO_ROOT):
@@ -881,7 +990,12 @@ def main() -> int:
 
     src_a = str((args.tree_a.resolve() / "src"))
     src_b = str((args.tree_b.resolve() / "src"))
-    manifest = build_manifest(eval_reps=args.eval_reps, holdout_reps=args.holdout_reps)
+    if args.manifest is not None:
+        manifest = load_frozen_manifest(args.manifest.resolve())
+        manifest_source = str(args.manifest.resolve())
+    else:
+        manifest = build_manifest(eval_reps=args.eval_reps, holdout_reps=args.holdout_reps)
+        manifest_source = "generated"
 
     manifest_meta = [
         {k: v for k, v in m.items() if k != "scenario_dict"}
@@ -913,6 +1027,7 @@ def main() -> int:
 
     wall_s = round(time.perf_counter() - t_start, 2)
     summary = summarize(manifest_meta, results, args.label_a, args.label_b, args.sha_a, args.sha_b)
+    summary["manifest_source"] = manifest_source
     summary["wall_clock_s"] = wall_s
     summary["workers"] = args.workers
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")

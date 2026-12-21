@@ -183,3 +183,116 @@ Before predictive multi-hop relay rotation, resolve the two remaining structural
 sources of endurance overruns: dispersed staging/holding slots (replacing the
 single `(0.0, 500.0)` waiting target) and deadlock-free multi-UAV lane-swap /
 LIFO staging coordination inside `RTHRouter` and `DepartureSequencer`.
+
+## Phase 6F continuation addendum
+
+### Trace-verified `x = gcs_x + 25.0` (`-50.0`) regressions
+
+Per-tick trace inspection of four scenarios where Phase 6F increased endurance
+violations over frozen Phase 6D confirms that `RTHRouter`'s `(-50.0, lane_y)`
+alignment rule directly introduced congestion/orbiting regressions even as it
+helped `s10142` and `s10120`:
+
+- `near_gcs_N10_hidden_s20050_holdout` (`6D: 0 -> 6F: 254`, `max_s=1454 s`):
+  `uav_4` (`[-62.0, 462.26]`, `lane=470.0`) targeted `(-50.0, 470.0)`, which
+  lay inside the 20 m bubble of parked `IDLE`/`READY` `uav_3` (`[-45.0, 472.8]`,
+  `taxi_x=-45.0`). `uav_4` logged `HOLD=0, TRUNCATE=0, DETOUR=301`, all against
+  `uav_3`, even though its own pad `(-75.0, 470.0)` was unobstructed.
+- `corner_biased_N10_known_s10201_eval` (`6D: 0 -> 6F: 573`, `max_s=1516 s`):
+  `uav_7` (`[-51.38, 556.18] -> [-50.0, 530.0]`) and `uav_9`
+  (`[-59.03, 537.54] -> [-50.0, 570.0]`) orbited each other along `x = -50.0`
+  beside parked `uav_8` (`-75, 550`): `uav_7` logged `DETOUR=264, TRUNCATE=61`;
+  `uav_9` logged `DETOUR=267, TRUNCATE=99`.
+- `clustered_N13_known_s20300_holdout` (`6D: 2 -> 6F: 995`, `max_s=1719 s`):
+  `uav_5` (`[-54.12, 437.85] -> [-50.0, 460.0]`) and `uav_3`
+  (`[-58.99, 454.0] -> [-50.0, 420.0]`) orbited around `x = -50.0` (`uav_5`:
+  `HOLD=2, DETOUR=668, TRUNCATE=135`; `uav_3`: `HOLD=1, DETOUR=539, TRUNCATE=38`).
+- `full_arena_N10_known_s20120_holdout` (`6D: 15 -> 6F: 594`, `max_s=1522 s`):
+  `uav_5` stalled `679` ticks against `uav_8` in the `(0, 500)` portal mouth
+  (even extended `±120°..180°` escape arcs failed `cand_alpha >= 0.35`), followed
+  by `x = -50.0` contention across `uav_4, uav_5, uav_6, uav_8, uav_9`.
+
+### Empirical thresholds vs formal guarantees
+
+All numeric heuristics added or used in Phase 6F are **empirical tuning
+hypotheses**, not formal feasibility, deadlock-freedom, or endurance guarantees:
+
+| Parameter / rule | Location | Role (heuristic, not guarantee) |
+|---|---|---|
+| `align_x = gcs_x + 25.0` (`-50.0`) | `safety/rth_router.py:101` | Helps behind-pad deadlocks on `s10142`/`s10120`, but conflicts with `taxi_x = -45.0` and induces orbital contention on `s20050`/`s10201`/`s20300` |
+| `rem_sortie <= 180.0` s | `safety/separation.py:108` | Tier-2 urgent-RTH slack tie-break cutoff |
+| `stall_ticks >= 2` | `safety/separation.py:341` | Trigger for extended escape arcs (`±120°..±165°`, `180°`) |
+| `cand_alpha >= 0.35` | `safety/separation.py:364` | Minimum forward-step fraction for escape arcs |
+| `actual_dist < 0.5` m | `safety/separation.py:412` | Stall-detection step threshold |
+| `stagger_time = uav_idx * 4.0` s | `safety/safety_assessor.py:438` | Fixed per-index RTH stagger |
+| `rank * 8.0` s | `safety/safety_assessor.py:459` | Warning threshold for `ALIGNMENT_CAPACITY_PRESSURE` |
+| `max_portal_range_m = 96.0` m | `safety/safety_assessor.py:355` | Nominal portal-route assumption in assessor |
+
+### Original vs widened corridor results (kept separate)
+
+Totals from the same frozen 6E manifest (`D:\workspace\bench6f_out\results.jsonl`):
+
+| Corridor config | Version | `n` | `conn / air_ticks` | `disc` (scens) | `tasks` | `det / del / miss` | `geo` | `sep` | `end` (scens, `max_s`) | `all_gnd` | `infeas_rth` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `orig_400_600` (`N=5,8,10`) | 6D | 96 | 156864/158607 | 1743 (40) | 472/1021 | 500/499/1 | 11574 | 0 | 492 (6, 1428 s) | 95 | 0 |
+| `orig_400_600` (`N=5,8,10`) | 6F | 96 | 171824/173191 | 1367 (36) | 468/1021 | 493/493/0 | 0 | 0 | 1620 (6, 1522 s) | 92 | 2171 |
+| `widened_360_640` (`N=13`) | 6D | 32 | 80903/82371 | 1468 (32) | 102/340 | 116/114/2 | 1569 | 0 | 1657 (8, 1708 s) | 29 | 0 |
+| `widened_360_640` (`N=13`) | 6F | 32 | 82735/83742 | 1007 (32) | 107/340 | 126/125/1 | 0 | 0 | 2045 (12, 1719 s) | 27 | 3078 |
+
+`orig_400_600` `infeasible_rth` breakdown: `SORTIE_UNOBSTRUCTED_INFEASIBLE: 1752`,
+`ALIGNMENT_CAPACITY_PRESSURE: 419`. `widened_360_640`:
+`SORTIE_UNOBSTRUCTED_INFEASIBLE: 2377`, `ALIGNMENT_CAPACITY_PRESSURE: 701`.
+Global `min_swept_all_m = 20.0` m, `battery_exhaustions = 0`, `landing_violations = 0`,
+`speed_violations = 0`, `physics_speed_violations = 0` in both slices.
+
+### Split hygiene & policy-comparison protocol
+
+- Legacy `holdout` (`seeds 20000..20310`, `n=32`) has been inspected during
+  Phase 6E/6F diagnosis and is now treated as **`inspected_holdout`** (no longer
+  blind).
+- A new untouched **`final_test_reserved`** seed manifest (`seeds 30000..30310`,
+  `32` scenarios, `1`/cell, metadata SHA-256
+  `d098986c1f1c83608ac8679c3ed443fa05d350edefd480af354b5a0ad24575d4`) was
+  generated via `benchmark_generalization.py --reserve-final-test` and stored
+  outside Git (`D:\workspace\final_test_reserved_manifest.json`). None of
+  those scenarios have been executed or inspected.
+- **Core-vs-policy comparison rule:** historical comparisons (e.g., 6D vs 6F)
+  use `--manifest` on the saved 6E manifest to document safety-core changes.
+  Future handoff-policy comparisons must pass `--manifest` and run both
+  policies on the **same corrected Phase 6F safety core** so safety changes and
+  handoff-policy changes are never confounded. `benchmark_generalization.py`
+  now emits `by_corridor` (`orig_400_600` vs `widened_360_640`) separately.
+
+### Handoff lifecycle counters & synthetic stress results
+
+Normal 128-scenario POIs use `service_duration: 2.0 s`, so zero handoffs
+were **dispatched** (`handoff_attempts = 0` across all 128 runs in both 6D and
+6F); however, a 2-scenario `--manifest` smoke replay (`s20170` + `s10060`,
+`orig_400_600` + `widened_360_640` separated cleanly in `by_corridor`) with the
+new counters immediately revealed `handoff_eligible_events = 13`, all rejected
+with `chain_not_active: 13` (zero dispatches, zero aborts, exact deterministic
+match on identical Phase 6F trees). Phase 6F adds explicit counters to
+`DynamicRelayManager`, `MissionResult.to_dict()["relay_management"]`, and
+`benchmark_generalization.py`: `handoff_eligible_events`, `handoff_rejections`,
+`handoff_rejection_reasons`, `handoff_dispatches`, `handoff_completions`,
+`handoff_aborts`, and `handoff_abort_reasons`, backed by
+`HandoffGuard.choose_with_reason`.
+
+Full `MissionRunner` stress results (`scripts/run_handoff_stress.py`,
+continuous swept separation verified on every tick across all moving and
+airborne pairs; all synthetic scenarios explicitly tagged):
+
+| Scenario | Kind | `eligible` | `rejected` (reasons) | `disp` | `comp` | `abort` (reasons) | `min_swept_all / air` | Viols |
+|---|---|---:|---|---:|---:|---|---:|---|
+| `persistent_warm` | `SYNTHETIC_PERSISTENT_TASK` | 7 | 6 (`no_connected_idle_spare: 6`) | 1 | 1 | 0 | 20.0 / 20.005 m | `{}` |
+| `persistent_pad` | `SYNTHETIC_PERSISTENT_TASK` | 16 | 16 (`insufficient_incumbent_reserve: 16`) | 0 | 0 | 0 | 20.0 / 20.005 m | `{}` |
+| `pre_aged_complete` | `SYNTHETIC_PRE_AGED` (`t=158`) | 1 | 0 | 1 | 1 | 0 | 20.0 / 20.005 m | `{}` |
+| `pre_aged_abort` | `SYNTHETIC_PRE_AGED` (`t=158`) | 14 | 13 (`no_connected_idle_spare: 13`) | 1 | 0 | 1 (`replacement_aborted: 1`) | 20.0 / 20.005 m | `{}` |
+| `pre_aged_shared_station_reject` | `SYNTHETIC_PRE_AGED` (`t=158`) | 16 | 16 (`shared_station: 16`) | 0 | 0 | 0 | 20.0 / 20.005 m | `{}` |
+
+Note: `pre_aged_*` runs explicitly set `I`'s sortie clock to `1124.0 s`
+(`takeoff_time = t - 1124.0`) once all four UAVs are stationary on task/station.
+They validate handoff accounting and safety mechanics only, not natural
+endurance frequency. Safe return within `1200 s` remains **infeasible under the
+current planar unserialized router** in `18/128` scenarios (`6/96` in
+`orig_400_600`, `12/32` in `widened_360_640`); no threshold was relaxed.
