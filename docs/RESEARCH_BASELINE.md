@@ -237,4 +237,106 @@ These deterministic simulation results cover three historical seeds, one
 generated profile and controlled configurations. They establish a baseline
 for design work only. Mission completion comparisons must account for the
 independent ingress, recharge, recovery and landing issues. No Phase 6B
-algorithm or production change is included.
+algorithm or production change is included in that commit.
+
+## Phase 6B follow-up | Single relay rotation
+
+The results above describe the historical tree. This comparison uses Phase 6A
+commit `9552fa10c44bdbf55ed98f3e57b3d0375b23a634` and the same three YAML
+hashes, control inputs, clocks and post-step Gamma observations on both versions.
+
+### Reproduction
+
+Geofence tests A, K and L now build the original five-UAV input in memory
+using `scripts/generate_random_scenario.py` with seed 2026 and its defaults.
+This is the generator behind the ignored fixture above. The eight-UAV
+benchmark with the same seed has different semantics. Fresh-interpreter tests
+now run from this checkout's src directory. With PYTHONPATH unset they had
+picked up a different editable checkout and failed its telemetry import.
+Each pytest command passed 478 tests in its own clean index export with
+PYTHONPATH unset and without the ignored YAML.
+
+Run the two pytest commands, compileall and diff check from the reproduction
+section. For a matched comparison, run the current audit script against each
+source tree in a fresh Python process from the Phase 6B root.
+
+```powershell
+git archive --format=zip -o ../source6a.zip 9552fa10c44bdbf55ed98f3e57b3d0375b23a634
+python -m zipfile -e ../source6a.zip ../source6a
+$missions = 'scenarios/random_seed_42.yaml','scenarios/random_seed_2026.yaml','scenarios/random_seed_5001.yaml'
+$env:PYTHONPATH = (Resolve-Path ../source6a/src).Path
+python scripts/audit_relay_handoff.py --trace-dir ../before6b --missions @missions
+$env:PYTHONPATH = (Resolve-Path src).Path
+python scripts/audit_relay_handoff.py --trace-dir ../after6b --missions @missions
+```
+
+### Admission and release
+
+With separation enabled, consider one unshared station on a registered active
+chain. Require a connected airborne idle spare inside the convex arena.
+Sample the two normals through the measured incumbent perpendicular to the
+line between its measured neighbours. Rank valid choices by transit distance,
+ID and coordinates. In `RelayManagementConfig`, `handoff_clearance_m` adds
+1 m to the 20 m minimum by default. `handoff_rf_margin_m` subtracts 5 m
+from hard range, capped at 95% of hard range. Both margins are configurable.
+
+Check a straight approach against current peers including failed airframes.
+Budget transit, lane return, safety stagger and energy for both aircraft
+with 60 s additional service for the spare. Recheck each tick. Require a
+fresh Gamma chain and both actual replacement edges active with positive
+estimated PDR at arrival within 1 m. Abort on lost required links or reserves.
+Before release, replay RTH in an isolated state with separation, geofence,
+kinematics and lane routing. Check both participants against moving and parked
+peers through landing. Future replans, link changes and departures are unknown.
+The live runner retains safety authority. A failed incumbent prompts replanning.
+A dispatch earns no recovery credit. Standalone legacy mappings lack the path
+needed to authorize rotation. Two samples can miss feasible alternatives.
+
+### Measured controls
+
+Ticks are zero-based. Offline counts cover D during ticks 1050-1799.
+Service is out of 200 s. No control completed a task or enabled detection.
+All produced zero detections and reports. Landing refers to I's first return.
+
+| Control | 6A to 6B swap | RTH start / landing, 6A to 6B | D offline | Service (s) |
+|---|---|---|---:|---:|
+| Warm | 1145 to 1128 | 1140 / 1175 to 1128 / 1166 | 0 to 0 | 150 to 159 |
+| Pad | none in either | 1140 / 1181 to 1140 / 1175 | 0 to 1 | 35 to 159 |
+| Failure at 1110 | false recovery to no credit | failed in place | 31 to 36 | 5 to 4 |
+
+Warm dispatch at 1124 moved P to (105,521). At the end of 1127 both
+Gamma edges measured 92.418 m and U had its 90 m GCS link. The swap
+preceded release and RTH within tick 1128. During 1124-1166 the closest
+I-P distance was 21 m and the minimum across moving pairs was 20.004999 m.
+The pad spare was outside the supported approach area and over 180 m away
+with 16 s to the safety trigger. No dispatch occurred. In the failure case
+the assessor still reports 690 geofence records and one landing-location
+record for the inactive aircraft. Longer disconnection remains a cost.
+
+### Full missions
+
+Both versions matched on the first four result columns. Empty fleet ticks
+count as connected under the existing convention. The last three columns
+show Phase 6B only. All eight aircraft finished grounded in every run.
+
+| Seed | Connected / 2700 | Longest gap (s) | Tasks / 10 | Detected / delivered / missed | Empty | Airborne minimum (m) | Including parked (m) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 42 | 2700 | 0 | 6 | 6 / 6 / 0 | 135 | 19.9999990 | 19.746 |
+| 2026 | 2700 | 0 | 3 | 3 / 3 / 0 | 217 | 19.9999980 | 19.480 |
+| 5001 | 2679 | 20 | 0 | 0 / 0 / 0 | 0 | 20.0049990 | 14.296 |
+
+No benchmark swapped. Dispatch counts fell from 0/2/1 to 0/0/0.
+The assessor recorded zero separation, geofence, endurance or battery
+violations. Applied physics velocities stayed within 5 m/s. Landing snaps
+still produced 11/3/3 larger snapshot jumps. The separate warm control
+showed a similar 5.09 m step. The tests use 1e-6 m and 1e-6 m/s tolerances,
+with a separate 1 m landing residual. Swept minima use linear physics
+segments before landing snaps. Airborne pairs include landing aircraft.
+The broader check includes every moving aircraft against all peers.
+Seed 2026 fell about 2e-6 m below 20 m between ticks on **both** versions,
+outside the test tolerance. Stage-1 exempts parked aircraft. Seed 5001's
+minimum including parked fell from 19.825 m to 14.296 m as returning
+`uav_1` passed READY `uav_2` at 1384. The ingress detours at 572-1365 and
+idle recharge loop (`uav_6` READY at 1715, 2017, 2319 and 2621) persist.
+The controlled warm swap demonstrates a limited simulation result. It gives
+no general safety assurance or full-mission completion improvement.

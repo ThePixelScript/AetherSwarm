@@ -1,4 +1,5 @@
 """Fresh-interpreter checks catch cycles hidden by suite import order."""
+from pathlib import Path
 import subprocess
 import sys
 import pytest
@@ -12,4 +13,7 @@ import pytest
     'from ares_swarm.simulation.runner import MissionRunner',
 ])
 def test_standalone_import(statement):
-    subprocess.run([sys.executable, '-c', statement], check=True, capture_output=True, text=True)
+    # A fresh interpreter does not inherit pytest's pythonpath. Import this checkout
+    # even when the environment has an editable installation of a different worktree.
+    src = Path(__file__).resolve().parents[1] / "src"
+    subprocess.run([sys.executable, '-c', statement], cwd=src, check=True, capture_output=True, text=True)

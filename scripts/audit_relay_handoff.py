@@ -1,8 +1,9 @@
-"""Phase 6A observations only. Run from the repository root with src on PYTHONPATH."""
+"""Evaluate the Phase 6A controls and unchanged mission inputs. Run from the repository root with src on PYTHONPATH."""
 import argparse
 import json
 from collections import Counter
 from hashlib import sha256
+from itertools import combinations
 from math import dist, sqrt
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from ares_swarm.core.commands import (
     HandoffRelayCommand, ReleaseRelayRoleCommand, StepPhysicsCommand,
 )
 from ares_swarm.core.enums import Role
+from ares_swarm.safety.separation import min_continuous_separation
 from ares_swarm.simulation.runner import MissionRunner
 
 
@@ -18,9 +20,8 @@ from ares_swarm.simulation.runner import MissionRunner
 UPSTREAM, STATION, SURVEY, STANDBY = (15, 500), (105, 500), (195, 500), (105, 540)
 
 
-def experiment(case="warm"):
-    """Fly from four legal pads. Script initial assignments only, never the handoff."""
-    runner = MissionRunner({
+def control_runner():
+    return MissionRunner({
         "duration": 1800, "dt": 1, "speed_limit": 5, "min_separation_m": 20,
         "communication": {"max_range": 100},
         "enable_auto_rth": True, "return_by_mission_end": True,
@@ -36,6 +37,11 @@ def experiment(case="warm"):
                  for uid, y in zip("IUDP", [500, 520, 460, 540])],
         "tasks": [{"id": "survey", "position": SURVEY, "spawn_time": 1050, "service_duration": 200}],
     })
+
+
+def experiment(case="warm", runner=None):
+    """Fly from four legal pads. Script initial assignments only, never the handoff."""
+    runner = runner or control_runner()
     manager = runner.relay_manager
     config = runner.connectivity_planner.config
     if config.comm_range_m * config.effective_range_factor != 95:
@@ -64,10 +70,16 @@ def experiment(case="warm"):
                 chain_id="audit", relay_ids=["U", "I"], station_positions=[UPSTREAM, STATION],
                 surveyor_id="D", task_id="survey", created_tick=t, created_time=t,
             )
+        previous = runner.state_store.snapshot()
         step = runner.step()
         if t >= 1050:
             net = runner.comm_analyzer.analyze(step.snapshot)
             row = observation(runner, step, net)
+            row["progress_s"] = step.snapshot.tasks["survey"].service_progress
+            row["swept_m"], row["airborne_swept_m"] = swept_minimum(runner, previous, step)
+            row["physics_peak_mps"] = max((dist((0, 0), c.new_velocity_xy)
+                                           for c in step.applied_commands
+                                           if isinstance(c, StepPhysicsCommand)), default=0)
             positions = row["xy"]
             row["links_m"] = {a + b: dist(positions[a], positions[b])
                               for a, b in ("UI", "ID", "UP", "PD", "IP")}
@@ -78,6 +90,27 @@ def experiment(case="warm"):
             row["recoveries"] = manager.relay_chain_recoveries
             row["violations"] = Counter(v.violation_type for v in runner.safety_assessor.report.violations)
             yield row
+
+
+def swept_minimum(runner, previous, step):
+    """Linear physics segments, excluding the separate landing snap and parked pairs."""
+    starts = {k: u.position_xy for k, u in previous.uavs.items()}
+    ends = dict(starts)
+    for cmd in step.applied_commands:
+        if isinstance(cmd, StepPhysicsCommand):
+            ends[cmd.uav_id] = cmd.new_position_xy
+    delta = {k: tuple(y - x for x, y in zip(starts[k], ends[k])) for k in starts}
+    flying = {k for k, rec in runner.safety_assessor.report.uav_flight_records.items()
+              if rec.is_airborne}
+    flying.update(e.entity_id for e in step.events if e.event_type.name == "UAV_LANDED")
+    moving, airborne = [], []
+    for a, b in combinations(starts, 2):
+        value = min_continuous_separation(starts[a], delta[a], starts[b], delta[b], 1)
+        if any(delta[a]) or any(delta[b]):
+            moving.append(value)
+        if a in flying and b in flying:
+            airborne.append(value)
+    return min(moving, default=None), min(airborne, default=None)
 
 
 def observation(runner, step, net):
@@ -113,6 +146,7 @@ def benchmark(path, trace=None):
     connected = longest = outage = empty = 0
     speed_errors = physics_errors = landing_jumps = swaps = 0
     peak_speed = 0.0
+    swept = air_swept = float("inf")
     attempts = set()
     for _ in range(runner.scenario.max_ticks):
         step = runner.step()
@@ -134,6 +168,11 @@ def benchmark(path, trace=None):
             speed_errors += speed > runner.scenario.speed_limit + 1e-6
             landing_jumps += uid in landings and speed > runner.scenario.speed_limit + 1e-6
             peak_speed = max(peak_speed, speed)
+        minimum, air_minimum = swept_minimum(runner, previous, step)
+        if air_minimum is not None:
+            air_swept = min(air_swept, air_minimum)
+        if minimum is not None:
+            swept = min(swept, minimum)
         previous = snap
         swaps += sum(isinstance(cmd, HandoffRelayCommand) for cmd in step.applied_commands)
         # The manager has no failed-handoff counter. Count distinct dispatched pairs.
@@ -151,6 +190,7 @@ def benchmark(path, trace=None):
         "scenario": path.name, "sha256_lf": sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest(),
         "ticks": snap.simulation_tick, "connected": connected, "empty": empty, "longest_gap": longest,
         "complete": metrics.tasks_completed, "total": len(snap.tasks),
+        "detections": metrics.total_detections, "swept_m": swept, "airborne_swept_m": air_swept,
         "delivered": metrics.reports_delivered, "misses": metrics.reports_deadline_exceeded,
         "min_m": safety.min_observed_separation_m, "separation": safety.separation_violations_count,
         "geofence": safety.geofence_violations_count, "speed": speed_errors, "peak_mps": peak_speed,
@@ -199,7 +239,12 @@ def main():
                 for row in rows:
                     print(json.dumps(row), file=trace)
         print(json.dumps({
-            "case": case,
+            "case": case, "progress_s": rows[-1]["progress_s"],
+            "swept_m": min(r["swept_m"] for r in rows if r["swept_m"] is not None),
+            "airborne_swept_m": min(r["airborne_swept_m"] for r in rows if r["airborne_swept_m"] is not None),
+            "landings_I": [r["t"] for r in rows if any(e[:2] == ("UAV_LANDED", "I") for e in r["events"])],
+            "reports": sum(e[0] == "TELEMETRY_DELIVERED" for r in rows for e in r["events"]),
+            "detections": sum(e[0] == "POI_DETECTED" for r in rows for e in r["events"]),
             "dispatch": next((r["t"] for r in rows if r["chains"].get("audit", {}).get("pending")), None),
             "rth": next((r["t"] for r in rows if r["rth"]["I"] == "ACTIVE"), None),
             "swap": [r["t"] for r in rows if r["swaps"]],

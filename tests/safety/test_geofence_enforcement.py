@@ -18,6 +18,8 @@ from __future__ import annotations
 
 from dataclasses import replace
 import math
+from pathlib import Path
+from runpy import run_path
 from types import MappingProxyType
 import pytest
 
@@ -29,6 +31,14 @@ from ares_swarm.safety.geofence import GeofenceEnforcer
 from ares_swarm.safety.separation import SeparationEnforcer
 from ares_swarm.simulation.runner import MissionRunner
 from ares_swarm.simulation.scenario import load_scenario
+
+
+@pytest.fixture(scope="module")
+def legacy_2026():
+    """Use the original five-UAV generator, without its optional YAML output."""
+    script = Path(__file__).resolve().parents[2] / "scripts" / "generate_random_scenario.py"
+    generate = run_path(str(script))["generate_random_scenario"]
+    return load_scenario(generate(seed=2026))
 
 
 def _make_airspace() -> ChallengeAirspace:
@@ -61,9 +71,9 @@ def _make_snapshot(
 
 
 # --- Test A: Seed 2026 Corridor Clipping Regression Test ---
-def test_a_seed_2026_corridor_clipping_eliminated():
+def test_a_seed_2026_corridor_clipping_eliminated(legacy_2026):
     """Test A: Challenge Seed 2026 with geofence enforcement eliminates corridor boundary violations."""
-    scenario = load_scenario("results/random/random_seed_2026.yaml")
+    scenario = legacy_2026
     # Enable both separation enforcement and geofence enforcement
     scenario = replace(
         scenario,
@@ -392,9 +402,9 @@ def test_j_combined_geofence_and_separation():
 
 
 # --- Test K: Disabled Enforcement Preserves Baseline ---
-def test_k_disabled_preserves_baseline():
+def test_k_disabled_preserves_baseline(legacy_2026):
     """Test K: When enforce_geofence is False, geofence_enforcer is None."""
-    scenario = load_scenario("results/random/random_seed_2026.yaml")
+    scenario = legacy_2026
     # Separation True, Geofence False
     scenario = replace(
         scenario,
@@ -415,9 +425,9 @@ def test_k_disabled_preserves_baseline():
 
 
 # --- Test L: Deterministic Replay ---
-def test_l_deterministic_replay():
+def test_l_deterministic_replay(legacy_2026):
     """Test L: Two independent runs with geofence enforcement produce bitwise identical results."""
-    scenario = load_scenario("results/random/random_seed_2026.yaml")
+    scenario = legacy_2026
     scenario = replace(
         scenario,
         challenge_profile=replace(

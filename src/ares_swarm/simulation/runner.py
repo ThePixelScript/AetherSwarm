@@ -27,6 +27,7 @@ from ..core.commands import (
     StepPhysicsCommand,
 )
 from ..autonomy.connectivity_planner import ConnectivityAwarePlanner, ConnectivityAwarePlannerConfig
+from ..autonomy.handoff import HandoffGuard
 from ..autonomy.relay_manager import DynamicRelayManager, RelayManagementConfig
 from ..core.enums import Role, RTHState, SortieState, TaskStatus
 from ..core.events import CommandRejection, DomainEvent, EventType, StateTransitionResult
@@ -511,8 +512,16 @@ class MissionRunner:
             challenge_profile = getattr(self.scenario, "challenge_profile", None)
             max_s = challenge_profile.max_sortie_duration_s if challenge_profile else 1200.0
             enf_s = challenge_profile.enforce_sortie_limit if challenge_profile else True
+            relay_snap = self.state_store.snapshot()
+            guard = None
+            if self.separation_enforcer is not None:
+                if relay_snap.state_version != current_snap.state_version:
+                    net_analysis = self.comm_analyzer.analyze(relay_snap)
+                guard = HandoffGuard(self.scenario, self.safety_assessor, self.rth_router,
+                                     self.relay_manager.config, relay_snap, net_analysis)
             relay_cmds = self.relay_manager.step(
-                snapshot=self.state_store.snapshot(),
+                snapshot=relay_snap,
+                guard=guard,
                 network_analysis=net_analysis,
                 flight_records=flight_records,
                 speed_limit=self.scenario.speed_limit,
@@ -657,7 +666,7 @@ class MissionRunner:
                                 )
                                 if chain_id:
                                     self.relay_manager.teardown_chain(
-                                        chain_id, commands=clear_cmds, tick=current_tick
+                                        chain_id, commands=clear_cmds, tick=current_tick, snapshot=snap_mid
                                     )
                             else:
                                 clear_cmds.append(

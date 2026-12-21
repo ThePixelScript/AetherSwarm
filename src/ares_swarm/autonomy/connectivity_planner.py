@@ -336,6 +336,8 @@ class ConnectivityAwarePlanner:
             if r.role == Role.RELAY and r.active and r.failure_state == FailureState.NORMAL and r.rth_state == RTHState.NONE
         ]
         for relay in active_relays:
+            if self.relay_manager.is_in_pending_handoff(relay.id):
+                continue
             if network_analysis and relay.id in network_analysis.connected_uav_ids:
                 d_relay_poi = math.hypot(relay.position_xy[0] - task.position_xy[0], relay.position_xy[1] - task.position_xy[1])
                 if d_relay_poi <= comm_limit:
@@ -621,7 +623,7 @@ class ConnectivityAwarePlanner:
 
                 # Tear down surviving chain components to prevent orphan relays
                 if chain_id:
-                    self.relay_manager.teardown_chain(chain_id, commands=commands, tick=tick)
+                    self.relay_manager.teardown_chain(chain_id, commands=commands, tick=tick, snapshot=snapshot)
             elif chain and not chain_ready:
                 desired_target = surv.position_xy if surv.position_xy[0] < -1.0 else (0.0, 500.0)
                 if surv.target_position != desired_target:
