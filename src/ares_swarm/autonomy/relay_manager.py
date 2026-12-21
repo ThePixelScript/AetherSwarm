@@ -108,6 +108,7 @@ class DynamicRelayManager:
         self._pending_single_handoffs: Dict[str, Dict[str, Any]] = {}
         self._pending_recoveries: Dict[str, Tuple[str, Optional[str]]] = {}
         self.return_support: Dict[str, str] = {}
+        self._return_support_peers: Dict[str, Set[str]] = {}
 
     def reset(self) -> None:
         """Reset internal relay manager state."""
@@ -135,6 +136,7 @@ class DynamicRelayManager:
         self._pending_single_handoffs.clear()
         self._pending_recoveries.clear()
         self.return_support.clear()
+        self._return_support_peers.clear()
 
     def register_chain(
         self,
@@ -271,6 +273,53 @@ class DynamicRelayManager:
             if h.get("replacement_id") == uav_id or h.get("incumbent_id") == uav_id:
                 return True
         return False
+
+    def _activate_return_support(
+        self,
+        chain: RelayChain,
+        snapshot: StateSnapshot,
+        gcs_id: Optional[str],
+        links: Set[Tuple[str, str]],
+        guard: Optional[HandoffGuard],
+        tick: int,
+        commands: List[Command],
+    ) -> None:
+        """Hold one connected airborne relay in place to cover withdrawing chain peers."""
+        if not (guard and guard.scenario.enable_auto_rth and gcs_id and links):
+            return
+        peers = {
+            pid
+            for pid in (chain.surveyor_id, *chain.relay_ids)
+            if (u := snapshot.uavs.get(pid)) is not None
+            and u.active
+            and u.failure_state == FailureState.NORMAL
+            and u.rth_state != RTHState.COMPLETE
+            and u.sortie_state not in (SortieState.LANDED, SortieState.RECHARGING)
+            and (gcs_id, pid) not in links
+        }
+        if not peers:
+            return
+        space = guard.safety.airspace
+        for rid in chain.relay_ids:
+            relay = snapshot.uavs.get(rid)
+            if (
+                rid in self.return_support
+                or self.is_in_pending_handoff(rid)
+                or not usable(relay)
+                or relay.role != Role.RELAY
+                or (gcs_id, rid) not in links
+                or len(self.relay_dependent_surveyors.get(rid, ())) != 1
+                or (space is not None and space.is_in_staging_area(relay.position_xy))
+            ):
+                continue
+            supported = peers - {rid}
+            if not supported:
+                continue
+            self.return_support[rid] = min(supported)
+            self._return_support_peers[rid] = supported
+            if relay.target_position not in (None, relay.position_xy):
+                commands.append(SetTargetPositionCommand(tick, rid, None))
+            break
 
     def _check_recoveries(self, snapshot, gcs_id, links):
         """Credit legacy replacements once, only on the required live route."""
@@ -589,15 +638,42 @@ class DynamicRelayManager:
                     links.update(((a, b), (b, a)))
         self._check_recoveries(snapshot, gcs_id, links)
 
-        # A surviving first hop can cover a returning surveyor. Keep it stationary
-        # only until direct contact or independent safety RTH, whichever comes first.
-        for rid, sid in list(self.return_support.items()):
+        # A surviving connected relay can cover withdrawing chain peers. Keep it
+        # stationary only until direct GCS contact or independent safety RTH,
+        # whichever comes first.
+        for rid in list(self.return_support):
             relay = snapshot.uavs.get(rid)
-            returning = snapshot.uavs.get(sid)
-            if (usable(relay) and returning and returning.rth_state == RTHState.ACTIVE
-                    and (gcs_id, rid) in links and (gcs_id, sid) not in links):
-                continue
+            peers = self._return_support_peers.get(rid)
+            if peers is None:
+                peers = {self.return_support[rid]}
+            if usable(relay) and (gcs_id, rid) in links:
+                still_needed = set()
+                for pid in peers:
+                    peer = snapshot.uavs.get(pid)
+                    if (
+                        peer is not None
+                        and peer.active
+                        and peer.failure_state == FailureState.NORMAL
+                        and peer.rth_state != RTHState.COMPLETE
+                        and peer.sortie_state not in (SortieState.LANDED, SortieState.RECHARGING)
+                        and (gcs_id, pid) not in links
+                        and (
+                            peer.rth_state == RTHState.ACTIVE
+                            or (
+                                peer.rth_state == RTHState.NONE
+                                and peer.assigned_task_id is None
+                                and pid not in self.relay_to_chain
+                                and pid not in self.surveyor_to_chain
+                            )
+                        )
+                    ):
+                        still_needed.add(pid)
+                if still_needed:
+                    self._return_support_peers[rid] = still_needed
+                    self.return_support[rid] = min(still_needed)
+                    continue
             self.return_support.pop(rid)
+            self._return_support_peers.pop(rid, None)
             if usable(relay) and relay.role == Role.RELAY:
                 commands.extend([ReleaseRelayRoleCommand(tick, rid, Role.IDLE), StartRTHCommand(tick, rid)])
                 self.relay_releases += 1
@@ -627,6 +703,7 @@ class DynamicRelayManager:
 
             surv = snapshot.uavs.get(chain.surveyor_id)
             if not surv or not surv.active or surv.rth_state != RTHState.NONE or surv.sortie_state in (SortieState.LANDED, SortieState.RECHARGING) or surv.assigned_task_id is None:
+                self._activate_return_support(chain, snapshot, gcs_id, links, guard, tick, commands)
                 self.teardown_chain(chain.chain_id, commands=commands, tick=tick, snapshot=snapshot)
                 continue
 
@@ -637,12 +714,7 @@ class DynamicRelayManager:
                     self.relay_chain_failures += 1
                     if any(not snapshot.uavs.get(r) or not snapshot.uavs[r].active for r in chain.relay_ids):
                         self.relay_losses += 1
-                        first = chain.relay_ids[0]
-                        if (guard.scenario.enable_auto_rth and (gcs_id, first) in links
-                                and (gcs_id, surv.id) not in links and usable(snapshot.uavs.get(first))
-                                and snapshot.uavs[first].role == Role.RELAY
-                                and len(self.relay_dependent_surveyors.get(first, ())) == 1):
-                            self.return_support[first] = surv.id
+                    self._activate_return_support(chain, snapshot, gcs_id, links, guard, tick, commands)
                 chain.status = ChainStatus.DEGRADED
                 continue
 

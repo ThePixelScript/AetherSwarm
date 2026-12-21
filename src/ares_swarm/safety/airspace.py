@@ -11,7 +11,7 @@ import math
 from typing import Optional, Tuple
 
 from ..core.constants import EPSILON
-from ..core.enums import Role, RTHState
+from ..core.enums import FailureState, Role, RTHState, SortieState
 from ..core.models import UAVState
 
 
@@ -22,6 +22,7 @@ class FlightPhase(str, Enum):
     MISSION = "MISSION"
     EGRESS = "EGRESS"
     LANDED = "LANDED"
+    FAILED = "FAILED"
 
 
 @dataclass(frozen=True)
@@ -91,6 +92,14 @@ class ChallengeAirspace:
         prev_phase: Optional[FlightPhase] = None,
     ) -> FlightPhase:
         """Determine flight phase for a UAV given its state and history."""
+        # Failed airframes are not landed; keep union containment checked separately.
+        if (
+            uav.failure_state == FailureState.FAILED
+            and uav.rth_state != RTHState.COMPLETE
+            and uav.sortie_state not in (SortieState.LANDED, SortieState.RECHARGING)
+        ):
+            return FlightPhase.FAILED
+
         # If UAV is inactive or RTH complete, it is considered landed
         if not uav.active or uav.rth_state == RTHState.COMPLETE:
             return FlightPhase.LANDED

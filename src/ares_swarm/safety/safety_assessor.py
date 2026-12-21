@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from ..core.commands import StartRTHCommand
 from ..core.constants import EPSILON
-from ..core.enums import Role, RTHState, SortieState
+from ..core.enums import FailureState, Role, RTHState, SortieState
 from ..core.models import StateSnapshot, UAVState
 from ..interfaces.communication import NetworkAnalysis
 from .airspace import ChallengeAirspace, FlightPhase
@@ -286,8 +286,13 @@ class SafetyAssessor:
                 if rec.current_sortie_duration_s > self.report.max_observed_sortie_duration_s:
                     self.report.max_observed_sortie_duration_s = rec.current_sortie_duration_s
 
-                # Detect landing
-                if not u.active or u.rth_state == RTHState.COMPLETE or u.sortie_state in (SortieState.LANDED, SortieState.RECHARGING):
+                # Detect landing vs in-flight failure
+                is_landed_state = (
+                    u.rth_state == RTHState.COMPLETE
+                    or u.sortie_state in (SortieState.LANDED, SortieState.RECHARGING)
+                    or (not u.active and u.failure_state != FailureState.FAILED)
+                )
+                if is_landed_state:
                     rec.landing_time = sim_time
                     rec.is_airborne = False
                     rec.landing_position = u.position_xy
@@ -307,6 +312,10 @@ class SafetyAssessor:
                             )
                             violations.append(v)
                             self.report.record_violation(v)
+                elif not u.active and u.failure_state == FailureState.FAILED:
+                    # Stop sortie timing for an in-flight failure without recording a landing or completed sortie.
+                    rec.is_airborne = False
+                    rec.cumulative_airborne_s += rec.current_sortie_duration_s
 
                 # Over-duration check (if enforce_sortie_limit is active)
                 if self.enforce_sortie_limit and rec.is_airborne:

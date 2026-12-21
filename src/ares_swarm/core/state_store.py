@@ -42,6 +42,7 @@ class StateStore:
         self._state_version: int = 0
         self._gcs_position: Tuple[float, float] = (0.0, 0.0)
         self._initial_uav_positions: Dict[str, Tuple[float, float]] = {}
+        self._ready_ground_positions: Dict[str, Tuple[float, float]] = {}
 
         if initial_snapshot:
             self._uavs = {u.id: u for u in initial_snapshot.uavs.values()}
@@ -51,6 +52,11 @@ class StateStore:
             self._state_version = initial_snapshot.state_version
             self._gcs_position = initial_snapshot.gcs_position
             self._initial_uav_positions = {u.id: u.position_xy for u in initial_snapshot.uavs.values()}
+            self._ready_ground_positions = {
+                u.id: u.position_xy
+                for u in initial_snapshot.uavs.values()
+                if u.sortie_state == SortieState.READY
+            }
 
     def snapshot(self) -> StateSnapshot:
         """Return an immutable point-in-time snapshot of current state."""
@@ -224,8 +230,18 @@ class StateStore:
                 if not task or task.assigned_uav_id != uav.id:
                     rejection = CommandRejection(cmd, RejectionCode.CONFLICTING_COMMAND, "UAV does not own this task")
                 else:
+                    new_sortie = (
+                        SortieState.READY
+                        if (
+                            uav.role != Role.RELAY
+                            and uav.rth_state == RTHState.NONE
+                            and uav.sortie_state == SortieState.ACTIVE
+                            and uav.position_xy == self._ready_ground_positions.get(uav.id)
+                        )
+                        else uav.sortie_state
+                    )
                     staged_tasks[task.id] = replace(task, status=TaskStatus.DEFERRED, assigned_uav_id=None)
-                    staged_uavs[uav.id] = replace(uav, assigned_task_id=None, target_position=None)
+                    staged_uavs[uav.id] = replace(uav, assigned_task_id=None, target_position=None, sortie_state=new_sortie)
                     staged_events.append(DomainEvent.create(
                         simulation_tick=self._simulation_tick,
                         simulation_time=self._simulation_time,
@@ -295,10 +311,22 @@ class StateStore:
                     )
                 else:
                     prev_role = uav.role
+                    new_sortie = (
+                        SortieState.READY
+                        if (
+                            cmd.next_role == Role.IDLE
+                            and uav.assigned_task_id is None
+                            and uav.rth_state == RTHState.NONE
+                            and uav.sortie_state == SortieState.ACTIVE
+                            and uav.position_xy == self._ready_ground_positions.get(uav.id)
+                        )
+                        else uav.sortie_state
+                    )
                     staged_uavs[uav.id] = replace(
                         uav,
                         role=cmd.next_role,
                         relay_target_id=None,
+                        sortie_state=new_sortie,
                     )
                     staged_events.append(DomainEvent.create(
                         simulation_tick=self._simulation_tick,
@@ -668,6 +696,14 @@ class StateStore:
                 self._tasks.update(staged_tasks)
                 events.extend(staged_events)
                 applied.append(cmd)
+                if isinstance(cmd, StepPhysicsCommand):
+                    ready_pos = self._ready_ground_positions.get(cmd.uav_id)
+                    if ready_pos is not None and (cmd.new_position_xy != ready_pos or cmd.new_velocity_xy != (0.0, 0.0)):
+                        self._ready_ground_positions.pop(cmd.uav_id, None)
+                elif isinstance(cmd, (CompleteRTHCommand, StartRechargeCommand)):
+                    self._ready_ground_positions.pop(cmd.uav_id, None)
+                elif isinstance(cmd, CompleteRechargeCommand):
+                    self._ready_ground_positions[cmd.uav_id] = self._uavs[cmd.uav_id].position_xy
 
         prev_version = self._state_version
         if applied:

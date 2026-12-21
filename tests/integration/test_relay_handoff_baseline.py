@@ -59,7 +59,12 @@ def test_pad_cannot_arrive_before_safety_rth():
     assert rows[1124]["station_m"]["P"] > 180
     assert rows[1139]["rth"]["I"] == "NONE"
     assert rows[1140]["rth"]["I"] == "ACTIVE" and "audit" not in rows[1140]["chains"]
-    assert rows[1175]["rth"]["I"] == "COMPLETE"
+    # U holds return support until its own mandatory RTH trigger at 1161;
+    # I detours around U while preserving separation and D stays connected.
+    assert rows[1160]["rth"]["U"] == "NONE" and rows[1161]["rth"]["U"] == "ACTIVE"
+    assert rows[1182]["rth"]["I"] == "ACTIVE" and rows[1183]["rth"]["I"] == "COMPLETE"
+    assert all("D" in rows[t]["connected"] for t in range(1140, 1184))
+    assert min(rows[t]["swept_m"] for t in range(1140, 1184) if rows[t]["swept_m"]) >= 20
     assert not any(r["swaps"] or r["chains"].get("audit", {}).get("pending") for r in rows.values())
     assert not any(r["rejections"] for r in rows.values())
     assert not rows[1799]["violations"]

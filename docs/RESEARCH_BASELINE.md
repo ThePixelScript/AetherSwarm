@@ -424,3 +424,99 @@ coordinating returns under competing reserves, outside this change.
   failure injection still produces 690 geofence records and one landing
   location record for the inactive airframe. These results cover the
   stated simulation cases only.
+
+## Phase 6D | Return connectivity
+
+Source `c663ec28c8c22ac1ec6fe472775f9a5ee0f88af0` on
+`research/aetherswarm-v2-baseline-reliability`. New branch:
+`research/aetherswarm-v2-return-connectivity`. Traces stay outside Git.
+Scenario LF SHA-256 hashes match Phase 6A–6C. Both pytest commands passed
+489 tests (`pytest -q` with `PYTHONPATH=src` and `python -m pytest -q`);
+compilation and whitespace checks passed.
+
+### Root cause (seed 2026 outage)
+
+In Phase 6C, `chain_poi_10` was `FORMING` with surveyor `uav_1` and relays
+`[uav_5, uav_6, uav_3, uav_7, uav_8]`. At tick 2181, `uav_6`
+`(109.80, 505.94)` hit its mandatory sortie-limit RTH trigger (`76 s`
+remaining vs `76.99 s` required including `20 s` margin and `20 s` stagger).
+Three conditions combined to strand `uav_3` `(202.20, 508.90)`:
+
+- `return_support` only activated for hardware-failed (`not active`) relays
+  and only tracked the surveyor (`uav_1`, already within direct GCS range),
+  not RTH-triggered teardowns or withdrawing relays (`uav_3`, `uav_6`).
+- `teardown_chain` released `uav_5` `(17.40, 502.97)` — which had `790 s`
+  sortie left, `93.9%` battery and a direct `92.45 m` GCS link — toward
+  `(0, 500)`. Idle fleet recycling then sent `uav_3`, `uav_7` and `uav_8` to
+  RTH at 2181 and `uav_5` at 2182 via `is_at_staging` (`< 15 m` from portal).
+- `uav_6` and `uav_3` withdrew along diverging Y-lanes (`530` vs `470`).
+  Their spacing exceeded `100 m` at post-step tick `2203` (`100.72 m`, `t=2202`)
+  and ticks `2206..2217` (`100.004..105.91 m`, `t=2205..2216`) until `uav_3`
+  reached direct GCS range (`99.02 m`) at `t=2217`.
+
+Phase 6B had zero outages on seed 2026 only because it stalled at 3/10 tasks
+on shorter `chain_poi_06`/`chain_poi_07` formations and never reached the
+5-relay `chain_poi_10` geometry. Holding `uav_5` stationary at `(17.40, 502.97)`
+was physically feasible without delaying mandatory RTH, violating separation,
+or leaving the geofence.
+
+### Changes
+
+- `autonomy/relay_manager.py`: generalized `return_support` (with
+  `_return_support_peers` and `_activate_return_support`) to hold one
+  connected airborne relay outside staging when a chain degrades (including
+  mandatory RTH) or exits, covering withdrawing chain peers until direct GCS
+  contact or the relay's own mandatory RTH, whichever comes first.
+- `core/state_store.py`: tracked `_ready_ground_positions` so releasing a
+  never-departed `RELAY` (to `IDLE`) or task restores `SortieState.READY`
+  instead of leaving `ACTIVE` on the pad.
+- `safety/airspace.py` and `safety/safety_assessor.py`: added
+  `FlightPhase.FAILED` for in-flight failed airframes (not `RTHState.COMPLETE`,
+  `LANDED` or `RECHARGING`) so an in-arena failure stops sortie timing without
+  recording a landing, crediting `sorties_completed`, or emitting spurious
+  `GEOFENCE`/`LANDING_LOCATION` records. Union geofence exits (even for
+  failed airframes) and genuine landings outside staging still violate.
+
+### Measurements (6C to 6D)
+
+| Seed | Connected / airborne | Empty | Outage intervals (post-step) | Tasks / 10 | Detections / delivered / missed |
+|---|---|---|---|---|---|
+| 42 | 1941/1941 to 1941/1941 | 759 to 759 | none to none | 6 to 6 | 6/6/0 to 6/6/0 |
+| 2026 | 2050/2063 to 2070/2070 | 637 to 630 | `[2203], [2206..2217]` to none | 5 to 5 | 5/5/0 to 5/5/0 |
+| 5001 | 2165/2165 to 2173/2173 | 535 to 527 | none to none | 2 to 2 | 2/2/0 to 2/2/0 |
+
+| Seed | Swept airborne (m) | Including parked (m) | Peak speed (m/s) | Peak landing step / snap (m) | Max sortie (s) | Final states |
+|---|---|---|---|---|---|---|
+| 42 | 20.000000001 to 20.000000001 | 20 to 20 | 5.0 to 5.0 | 5.0 / 0.0 to 5.0 / 0.0 | 698 to 698 | `READY 3, RECHARGING 5` to `READY 3, RECHARGING 5` |
+| 2026 | 20.0 to 20.0 | 20 to 20 | 5.0 to 5.0 | 5.0 / 0.0 to 5.0 / 0.0 | 1161 to 1161 | `RECHARGING 7, ACTIVE 1` to `RECHARGING 5, READY 3` |
+| 5001 | 20.000000000002 to 20.000000000002 | 20 to 20 | 5.0 to 5.0 | 5.0 / 0.0 to 5.0 / 0.0 | 1168 to 1168 | `RECHARGING 7, READY 1` to `RECHARGING 8` |
+
+All six runs had zero assessor violations and all eight aircraft grounded in
+staging at tick 2700 (`uav_5` held `2181..2217` on seed 2026 and released with
+`753 s` remaining; `uav_2` held `1367..1405` on seed 5001 and released with
+`504 s` remaining). Seed 2026 `chain_failures` went `3 -> 2` and `recharges`
+remained `17`; seed 5001 `recharges` went `9 -> 8`. Controlled flights:
+
+- `warm`: swap at `1128`, `D` offline `0`, `progress_s` `164.0`, first `I`
+  landing `1167` (second `1781 -> 1780`), swept `20.0` (airborne `20.005`),
+  violations `{}`.
+- `pad`: `U` held `return_support` until mandatory RTH at `1161`; `I` detoured
+  around `U` and landed at `1183` (`1175 -> 1183`), `D` offline `1 -> 0`,
+  `progress_s` `170.0 -> 162.0`, swept `20.0` (airborne `20.005`),
+  violations `{}`.
+- `failure`: `D` offline `16` (`1110..1125`), `progress_s` `4.0`, recoveries
+  `0`, swept `20.0` (airborne `20.005`), violations
+  `{GEOFENCE: 690, LANDING_LOCATION: 1} -> {}`.
+
+### Limitations
+
+- If no usable connected relay outside staging remains (e.g., all relays are
+  failed or in mandatory RTH simultaneously), diverging Y-lanes during RTH can
+  still sever inter-UAV links; mandatory RTH is never delayed.
+- On seed 2026, `COMMUNICATION_REPLAN` still sends `StartRTHCommand` to a
+  never-departed pad surveyor (`uav_1` at `t=2619`, previously also `uav_2` at
+  `t=2637`), producing a zero-distance `UAV_LANDED`/`SORTIE_COMPLETED` event
+  and 300 s recharge; `StartRTHCommand` semantics remain unchanged for unit
+  test compatibility.
+- These results cover the three tested seeds and three controlled cases only;
+  they do not establish universal return connectivity or safety.
