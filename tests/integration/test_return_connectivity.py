@@ -177,6 +177,7 @@ def test_grounded_release_restores_ready_but_departed_stays_active():
     assert store.snapshot().uavs["u2"].sortie_state == SortieState.ACTIVE
     assert not store.apply([ReleaseTaskCommand(0, "u2", "t1", "abort")]).rejected_commands
     assert store.snapshot().uavs["u2"].sortie_state == SortieState.READY
+    assert store.snapshot().uavs["u2"].role == Role.IDLE
 
     # Moving via StepPhysicsCommand clears the grounded pad marker -> stays ACTIVE on release
     assert not store.apply([AssignRelayRoleCommand(0, "u1", (20.0, 570.0), "u2")]).rejected_commands
@@ -293,9 +294,64 @@ def test_seed_2026_return_connectivity_and_no_grounded_active_uav():
     assert u5_held
     assert not outages
     assert not runner.safety_assessor.report.violations
+    # Verify no zero-distance pad-only landing occurred for never-departed uav_1 at t=2619.
+    saw_air = {uid: False for uid in runner.initial_snapshot.uavs}
+    pad_only = []
+    for step in runner.history:
+        for uid, rec in runner.safety_assessor.report.uav_flight_records.items():
+            if step.snapshot.uavs[uid].position_xy != runner.initial_snapshot.uavs[uid].position_xy:
+                saw_air[uid] = True
+        for ev in step.events:
+            if ev.event_type.name == "UAV_RECHARGED":
+                saw_air[ev.entity_id] = False
+            elif ev.event_type.name == "UAV_LANDED" and not saw_air[ev.entity_id]:
+                pad_only.append((step.tick, ev.entity_id))
+    assert not pad_only
     final = runner.state_store.snapshot()
     for uid, uav in final.uavs.items():
         rec = runner.safety_assessor.report.uav_flight_records[uid]
         assert not rec.is_airborne
         assert runner.airspace.is_in_staging_area(uav.position_xy)
         assert uav.sortie_state in (SortieState.READY, SortieState.RECHARGING, SortieState.LANDED)
+
+
+def test_pad_bound_replan_skips_zero_distance_rth():
+    """COMMUNICATION_REPLAN releases a never-departed pad surveyor without RTH/recharge."""
+    from ares_swarm.autonomy.connectivity_planner import ConnectivityAwarePlanner
+    from ares_swarm.autonomy.relay_manager import ChainStatus, RelayChain
+    from ares_swarm.core.enums import TaskStatus
+
+    rm = DynamicRelayManager()
+    planner = ConnectivityAwarePlanner(relay_manager=rm)
+    u_surv = UAVState(
+        id="uav_1",
+        position_xy=(-75.0, 430.0),
+        velocity_xy=(0.0, 0.0),
+        role=Role.SURVEYOR,
+        assigned_task_id="poi_10",
+        sortie_state=SortieState.ACTIVE,
+        active=True,
+    )
+    u_rel = UAVState(
+        id="uav_2",
+        position_xy=(100.0, 500.0),
+        role=Role.RELAY,
+        rth_state=RTHState.ACTIVE,
+        sortie_state=SortieState.RTH,
+        active=True,
+    )
+    task = TaskState(id="poi_10", position_xy=(400.0, 500.0), priority=1, status=TaskStatus.ASSIGNED, assigned_uav_id="uav_1")
+    snap = _snap({"uav_1": u_surv, "uav_2": u_rel}, {"poi_10": task}, tick=10, sim_time=10.0)
+    chain = RelayChain("c1", "poi_10", "uav_1", ["uav_2"], [(100.0, 500.0)], 0, 0.0, status=ChainStatus.DEGRADED)
+    rm.register_chain(chain)
+    records = {"uav_1": UAVFlightRecord(uav_id="uav_1", is_airborne=False)}
+
+    cmds = planner.monitor_active_tasks(snap, flight_records=records)
+    assert any(isinstance(c, ReleaseTaskCommand) and c.uav_id == "uav_1" for c in cmds)
+    assert not any(isinstance(c, StartRTHCommand) and c.uav_id == "uav_1" for c in cmds)
+
+    # Same degraded chain when surveyor IS airborne must still issue StartRTHCommand.
+    rm.register_chain(RelayChain("c1", "poi_10", "uav_1", ["uav_2"], [(100.0, 500.0)], 0, 0.0, status=ChainStatus.DEGRADED))
+    records_air = {"uav_1": UAVFlightRecord(uav_id="uav_1", is_airborne=True)}
+    cmds_air = planner.monitor_active_tasks(snap, flight_records=records_air)
+    assert any(isinstance(c, StartRTHCommand) and c.uav_id == "uav_1" for c in cmds_air)

@@ -520,3 +520,11 @@ remained `17`; seed 5001 `recharges` went `9 -> 8`. Controlled flights:
   test compatibility.
 - These results cover the three tested seeds and three controlled cases only;
   they do not establish universal return connectivity or safety.
+
+## Phase 6E | Generalization benchmark
+
+See [GENERALIZATION_BENCHMARK.md](GENERALIZATION_BENCHMARK.md) for the
+128-scenario paired Phase 6C vs 6D benchmark (4 spatial profiles x 4 fleet
+sizes x 2 visibility profiles, `eval` + reserved `holdout`), exposed corridor
+geofence / congestion endurance defects, and the Phase 6E pad-bound
+`COMMUNICATION_REPLAN` zero-distance RTH fix (`scripts/benchmark_generalization.py`).

@@ -230,18 +230,26 @@ class StateStore:
                 if not task or task.assigned_uav_id != uav.id:
                     rejection = CommandRejection(cmd, RejectionCode.CONFLICTING_COMMAND, "UAV does not own this task")
                 else:
-                    new_sortie = (
-                        SortieState.READY
-                        if (
-                            uav.role != Role.RELAY
-                            and uav.rth_state == RTHState.NONE
-                            and uav.sortie_state == SortieState.ACTIVE
-                            and uav.position_xy == self._ready_ground_positions.get(uav.id)
-                        )
-                        else uav.sortie_state
+                    is_ready_ground = (
+                        uav.role != Role.RELAY
+                        and uav.rth_state == RTHState.NONE
+                        and uav.sortie_state == SortieState.ACTIVE
+                        and uav.position_xy == self._ready_ground_positions.get(uav.id)
+                    )
+                    new_sortie = SortieState.READY if is_ready_ground else uav.sortie_state
+                    new_role = (
+                        Role.IDLE
+                        if (is_ready_ground and uav.role in (Role.SURVEYOR, Role.SCOUT))
+                        else uav.role
                     )
                     staged_tasks[task.id] = replace(task, status=TaskStatus.DEFERRED, assigned_uav_id=None)
-                    staged_uavs[uav.id] = replace(uav, assigned_task_id=None, target_position=None, sortie_state=new_sortie)
+                    staged_uavs[uav.id] = replace(
+                        uav,
+                        assigned_task_id=None,
+                        target_position=None,
+                        sortie_state=new_sortie,
+                        role=new_role,
+                    )
                     staged_events.append(DomainEvent.create(
                         simulation_tick=self._simulation_tick,
                         simulation_time=self._simulation_time,

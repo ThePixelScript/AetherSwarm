@@ -626,12 +626,21 @@ class ConnectivityAwarePlanner:
                         reason="COMMUNICATION_LOSS_CHAIN_SEVERED",
                     )
                 )
-                commands.append(
-                    StartRTHCommand(
-                        source_tick=tick,
-                        uav_id=surv.id,
-                    )
+                rec = flight_records.get(surv.id) if flight_records else None
+                grounded_on_pad = (
+                    rec is not None
+                    and not getattr(rec, "is_airborne", True)
+                    and surv.velocity_xy == (0.0, 0.0)
+                    and abs(surv.position_xy[0] - snapshot.gcs_position[0]) <= 5.0
+                    and abs(surv.position_xy[1] - snapshot.gcs_position[1]) <= 150.0
                 )
+                if not grounded_on_pad:
+                    commands.append(
+                        StartRTHCommand(
+                            source_tick=tick,
+                            uav_id=surv.id,
+                        )
+                    )
                 self.communication_induced_replans += 1
                 self._disconnected_time.pop(surv.id, None)
 
