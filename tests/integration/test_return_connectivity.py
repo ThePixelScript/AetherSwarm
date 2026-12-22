@@ -287,8 +287,8 @@ def test_seed_2026_return_connectivity_and_no_grounded_active_uav():
             outages.append((step.tick, sorted(missing)))
         if runner.relay_manager.return_support:
             rs_active = True
-        if step.tick == 2177:
-            assert "uav_4" in runner.relay_manager.return_support
+        if step.tick == 2187:
+            assert "uav_6" in runner.relay_manager.return_support
             u5_held = True
     assert u5_held and rs_active
     assert not outages

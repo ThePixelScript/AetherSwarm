@@ -753,7 +753,10 @@ class MissionRunner:
                                     continue  # READY aircraft retain last sortie time until takeoff.
                                 rem_sortie = max(0.0, self.safety_assessor.max_sortie_duration_s
                                                  - rec.current_sortie_duration_s)
-                                is_at_staging = math.hypot(u.position_xy[0] - 0.0, u.position_xy[1] - 500.0) < 15.0
+                                is_at_staging = (
+                                    u.position_xy[0] <= 40.0
+                                    and 380.0 <= u.position_xy[1] <= 620.0
+                                )
                                 if is_at_staging or rem_sortie < 300.0 or u.battery_percent < 70.0:
                                     idle_recycle_cmds.append(
                                         StartRTHCommand(

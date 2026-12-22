@@ -36,14 +36,14 @@ def test_warm_swap_verified_before_release_and_safe_through_landing():
     assert rows[1128]["chains"]["audit"]["relays"] == ["U", "P"]
     assert [e[0] for e in rows[1128]["events"] if e[1] == "I"] == [
         "RELAY_HANDOFF", "RELAY_RELEASED", "RTH_TRIGGERED"]
-    assert rows[1166]["rth"]["I"] == "ACTIVE"
-    assert rows[1166]["xy"]["I"][1] == 500  # Aligned with the lane before touchdown.
-    assert 0 < dist(rows[1166]["xy"]["I"], (-75, 500)) <= 5
-    assert rows[1167]["rth"]["I"] == "COMPLETE"
-    assert rows[1167]["xy"]["I"] == (-75, 500)
-    assert ("UAV_LANDED", "I") in [e[:2] for e in rows[1167]["events"]]
-    assert rows[1167]["progress_s"] > before["progress_s"]
-    for t in range(1124, 1168):
+    assert rows[1164]["rth"]["I"] == "ACTIVE"
+    assert rows[1164]["xy"]["I"][1] == 500  # Aligned with the lane before touchdown.
+    assert 0 < dist(rows[1164]["xy"]["I"], (-75, 500)) <= 5
+    assert rows[1165]["rth"]["I"] == "COMPLETE"
+    assert rows[1165]["xy"]["I"] == (-75, 500)
+    assert ("UAV_LANDED", "I") in [e[:2] for e in rows[1165]["events"]]
+    assert rows[1165]["progress_s"] > before["progress_s"]
+    for t in range(1124, 1166):
         r = rows[t]
         assert r["swept_m"] >= 20 and "D" in r["connected"]
         assert r["physics_peak_mps"] <= 5 + EPS
@@ -62,11 +62,11 @@ def test_pad_cannot_arrive_before_safety_rth():
     # U holds return support until its own mandatory RTH trigger at 1159
     # (exact lane-route distance hypot(15,20)+75=100m -> 20s + 20s margin + 12s stagger = 52s remaining,
     # vs legacy 90m -> 18s -> 50s at 1161);
-    # I clears U and lands at 1180 while preserving separation and D stays connected.
+    # I bypasses U cleanly and lands at 1177 (3s faster than 6F) while preserving separation and D stays connected.
     assert rows[1158]["rth"]["U"] == "NONE" and rows[1159]["rth"]["U"] == "ACTIVE"
-    assert rows[1179]["rth"]["I"] == "ACTIVE" and rows[1180]["rth"]["I"] == "COMPLETE"
-    assert all("D" in rows[t]["connected"] for t in range(1140, 1181))
-    assert min(rows[t]["swept_m"] for t in range(1140, 1181) if rows[t]["swept_m"]) >= 20
+    assert rows[1176]["rth"]["I"] == "ACTIVE" and rows[1177]["rth"]["I"] == "COMPLETE"
+    assert all("D" in rows[t]["connected"] for t in range(1140, 1178))
+    assert min(rows[t]["swept_m"] for t in range(1140, 1178) if rows[t]["swept_m"]) >= 20
     assert not any(r["swaps"] or r["chains"].get("audit", {}).get("pending") for r in rows.values())
     assert not any(r["rejections"] for r in rows.values())
     assert not rows[1799]["violations"]
