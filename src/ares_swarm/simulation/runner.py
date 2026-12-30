@@ -303,6 +303,7 @@ class MissionRunner:
         relay_manager: Optional[DynamicRelayManager] = None,
         connectivity_planner: Optional[ConnectivityAwarePlanner] = None,
         discovery_manager: Optional[DiscoveryManager] = None,
+        preserve_idle_bridges: Optional[bool] = None,
     ):
         if isinstance(scenario, ScenarioConfig):
             self.scenario = scenario
@@ -311,6 +312,11 @@ class MissionRunner:
 
         self.seed = seed if seed is not None else self.scenario.seed
         self.enable_task_progress = enable_task_progress
+        self.preserve_idle_bridges = (
+            bool(getattr(self.scenario, "preserve_idle_bridges", True))
+            if preserve_idle_bridges is None
+            else bool(preserve_idle_bridges)
+        )
         self.safety_hook = safety_hook
         self._custom_autonomy_adapter = autonomy_adapter
         self._custom_comm_analyzer = comm_analyzer
@@ -427,6 +433,7 @@ class MissionRunner:
         self._newly_freed_uav: bool = False
         self._new_task_visible: bool = False
         self.allocator_reassessment_count: int = 0
+        self.bridge_recycle_deferrals: int = 0
 
         self.reset(self.seed)
 
@@ -493,6 +500,7 @@ class MissionRunner:
         self._newly_freed_uav = False
         self._new_task_visible = False
         self.allocator_reassessment_count = 0
+        self.bridge_recycle_deferrals = 0
         return self.state_store.snapshot()
 
     def step(self) -> StepResult:
@@ -763,8 +771,21 @@ class MissionRunner:
                 )
                 if all_done:
                     auto_rth_cmds = []
+                    flight_recs_auto = getattr(self.safety_assessor.report, "uav_flight_records", {})
                     for u in sorted(snap_post_prog.uavs.values(), key=lambda x: x.id):
                         if u.active and u.rth_state == RTHState.NONE and u.sortie_state not in (SortieState.LANDED, SortieState.RECHARGING):
+                            if allow_multi_sortie and hasattr(self, "rth_router") and self.rth_router is not None:
+                                rec_a = flight_recs_auto.get(u.id)
+                                lane_y = self.rth_router.get_rth_lane_y(u, snap_post_prog)
+                                on_pad = math.hypot(u.position_xy[0] - gcs_pos[0], u.position_xy[1] - lane_y) <= 1e-4
+                                if (
+                                    (rec_a is None or not rec_a.is_airborne)
+                                    and u.sortie_state == SortieState.READY
+                                    and on_pad
+                                    and u.battery_energy >= u.battery_capacity - 1e-6
+                                ):
+                                    # Already grounded on assigned pad at full charge; avoid fake RTH->RECHARGE loop.
+                                    continue
                             auto_rth_cmds.append(
                                 StartRTHCommand(
                                     source_tick=current_tick,
@@ -786,10 +807,14 @@ class MissionRunner:
                         t.status in (TaskStatus.ASSIGNED, TaskStatus.IN_PROGRESS)
                         for t in snap_recycle.tasks.values()
                     )
-                    bridge_ids = _find_bridge_uav_ids(
-                        snap_recycle,
-                        self.comm_analyzer.analyze(snap_recycle),
-                        flight_recs,
+                    bridge_ids = (
+                        _find_bridge_uav_ids(
+                            snap_recycle,
+                            self.comm_analyzer.analyze(snap_recycle),
+                            flight_recs,
+                        )
+                        if self.preserve_idle_bridges
+                        else set()
                     )
                     for u in sorted(snap_recycle.uavs.values(), key=lambda x: x.id):
                         if (
@@ -821,6 +846,8 @@ class MissionRunner:
                                             uav_id=u.id,
                                         )
                                     )
+                                elif is_at_staging and u.id in bridge_ids:
+                                    self.bridge_recycle_deferrals += 1
                     if idle_recycle_cmds:
                         res_rec = self.state_store.apply(idle_recycle_cmds)
                         applied_commands.extend(res_rec.applied_commands)
@@ -989,8 +1016,26 @@ class MissionRunner:
                         for t in snap.tasks.values()
                     )
                 )
+                recs_end = getattr(self.safety_assessor.report, "uav_flight_records", {})
+                allow_ms_end = (
+                    (not challenge_prof.enforce_single_sortie)
+                    if (challenge_prof := getattr(self.scenario, "challenge_profile", None)) and challenge_prof.enabled
+                    else bool(getattr(self.scenario, "allow_multi_sortie", False) or getattr(self.scenario, "enable_recharge", False))
+                )
                 all_uavs_landed = all(
-                    not u.active and u.rth_state == RTHState.COMPLETE
+                    (not u.active and u.rth_state == RTHState.COMPLETE)
+                    or (
+                        allow_ms_end
+                        and u.sortie_state == SortieState.READY
+                        and u.battery_energy >= u.battery_capacity - 1e-6
+                        and (rec_e := recs_end.get(u.id)) is not None
+                        and not rec_e.is_airborne
+                        and (
+                            self.airspace.is_in_staging_area(u.position_xy)
+                            if self.airspace is not None
+                            else math.hypot(u.position_xy[0] - self.scenario.gcs_position[0], u.position_xy[1] - self.scenario.gcs_position[1]) <= 1e-4
+                        )
+                    )
                     for u in snap.uavs.values()
                     if u.failure_state.name != "FAILED"
                 )

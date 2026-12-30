@@ -451,7 +451,10 @@ payload = json.loads(sys.stdin.read())
 sd = payload["scenario_dict"]
 t0 = time.perf_counter()
 try:
-    runner = MissionRunner(sd)
+    runner_kwargs = {}
+    if payload.get("preserve_idle_bridges") is not None:
+        runner_kwargs["preserve_idle_bridges"] = bool(payload["preserve_idle_bridges"])
+    runner = MissionRunner(sd, **runner_kwargs)
     manager = runner.relay_manager
     previous = runner.initial_snapshot
     connected = outage = longest = empty = outage_uav_ticks = 0
@@ -625,6 +628,7 @@ try:
         "relay_recoveries": manager.relay_recovery_successes if manager is not None else 0,
         "chain_recoveries": manager.relay_chain_recoveries if manager is not None else 0,
         "comm_replans": runner.connectivity_planner.communication_induced_replans if runner.connectivity_planner else 0,
+        "bridge_recycle_deferrals": getattr(runner, "bridge_recycle_deferrals", 0),
         "infeasible_rth_events": len(getattr(safety, "infeasible_rth_events", ())),
         "infeasible_rth_by_reason": dict(Counter(e["reason"] for e in getattr(safety, "infeasible_rth_events", ()))),
     }
@@ -645,13 +649,16 @@ _CHILD_RUNNER_CODE = _CHILD_RUNNER_CODE.replace(
 )
 
 
-def _run_one_child(args: tuple[str, str, str, dict[str, Any], str]) -> dict[str, Any]:
-    scenario_id, label, src_dir, scenario_dict, python_exe = args
+def _run_one_child(args: tuple[Any, ...]) -> dict[str, Any]:
+    scenario_id, label, src_dir, scenario_dict, python_exe, bridge_opt = args
     env = dict(os.environ)
     env["PYTHONPATH"] = src_dir
+    child_payload: dict[str, Any] = {"scenario_dict": scenario_dict}
+    if bridge_opt is not None:
+        child_payload["preserve_idle_bridges"] = bridge_opt
     proc = subprocess.run(
         [python_exe, "-c", _CHILD_RUNNER_CODE],
-        input=json.dumps({"scenario_dict": scenario_dict}),
+        input=json.dumps(child_payload),
         capture_output=True,
         text=True,
         env=env,
@@ -799,6 +806,8 @@ def _paired_summary(
             "scenarios_with_grounded_active": sum(r["final_sortie_states"].get("ACTIVE", 0) > 0 for r in rs),
             "grounded_active_uavs": sum(r["final_sortie_states"].get("ACTIVE", 0) for r in rs),
             "pad_only_landings": sum(r["pad_only_landings"] for r in rs),
+            "recharges": sum(r["recharges"] for r in rs),
+            "bridge_recycle_deferrals": sum(r.get("bridge_recycle_deferrals", 0) for r in rs),
             "return_support_activations": sum(r["return_support_activations"] for r in rs),
             "return_support_uav_ticks": sum(r["return_support_uav_ticks"] for r in rs),
             "handoff_attempts": sum(r["handoff_attempts"] for r in rs),
@@ -968,6 +977,8 @@ def main() -> int:
     parser.add_argument("--holdout-reps", type=int, default=1)
     parser.add_argument("--workers", type=int, default=min(os.cpu_count() or 4, 10))
     parser.add_argument("--python", type=str, default=sys.executable)
+    parser.add_argument("--bridge-a", choices=("default", "on", "off"), default="default", help="Override preserve_idle_bridges for tree-a")
+    parser.add_argument("--bridge-b", choices=("default", "on", "off"), default="default", help="Override preserve_idle_bridges for tree-b")
     args = parser.parse_args()
 
     if args.reserve_final_test is not None:
@@ -1003,10 +1014,11 @@ def main() -> int:
     ]
     (out_dir / "manifest.json").write_text(json.dumps(manifest_meta, indent=2) + "\n", encoding="utf-8")
 
+    bridge_map = {"default": None, "on": True, "off": False}
     jobs = []
     for m in manifest:
-        jobs.append((m["scenario_id"], args.label_a, src_a, m["scenario_dict"], args.python))
-        jobs.append((m["scenario_id"], args.label_b, src_b, m["scenario_dict"], args.python))
+        jobs.append((m["scenario_id"], args.label_a, src_a, m["scenario_dict"], args.python, bridge_map[args.bridge_a]))
+        jobs.append((m["scenario_id"], args.label_b, src_b, m["scenario_dict"], args.python, bridge_map[args.bridge_b]))
 
     print(f"Running {len(manifest)} paired scenarios ({len(jobs)} total runs) across {args.workers} workers...", flush=True)
     t_start = time.perf_counter()

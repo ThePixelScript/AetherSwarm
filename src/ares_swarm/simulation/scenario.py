@@ -87,6 +87,7 @@ class ScenarioConfig:
     enable_relay_manager: bool = False
     enable_connectivity_aware_planning: bool = False
     enable_departure_sequencing: bool = True
+    preserve_idle_bridges: bool = True
     uavs: tuple[dict[str, Any], ...] = ()
     tasks: tuple[dict[str, Any], ...] = ()
     hidden_pois: tuple[dict[str, Any], ...] = ()
@@ -275,6 +276,7 @@ def load_scenario(source: str | Path | dict[str, Any]) -> ScenarioConfig:
         recharge_duration_s=recharge_duration_s,
         enforce_single_sortie=enforce_single_sortie,
         enable_departure_sequencing=bool(raw.get("enable_departure_sequencing", challenge_profile.enable_departure_sequencing)),
+        preserve_idle_bridges=bool(raw.get("preserve_idle_bridges", True)),
         uavs=uavs_raw,
         tasks=tasks_raw,
         hidden_pois=hidden_pois_raw,

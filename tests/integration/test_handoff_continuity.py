@@ -113,3 +113,70 @@ def test_s10071_zero_endurance_and_continuous_swept_separation():
     assert rep.separation_violations_count == 0
     assert rep.flight_duration_violations_count == 0
     assert rep.max_observed_sortie_duration_s <= 1200.0
+
+
+def test_preserve_idle_bridges_toggle_controls_warm_outage():
+    """Disabling preserve_idle_bridges reproduces the 1182-1194 warm outage cleanly."""
+    runner_off = _AUDIT["control_runner"]()
+    runner_off.preserve_idle_bridges = False
+    rows_off = {r["t"]: r for r in _AUDIT["experiment"]("warm", runner_off)}
+    offline_d_off = [
+        t for t, r in rows_off.items()
+        if "D" not in r["connected"] and r["sortie"]["D"] not in ("LANDED", "RECHARGING")
+    ]
+    assert 1182 in offline_d_off and 1194 in offline_d_off
+    assert rows_off[1173]["rth"]["P"] == "ACTIVE"
+    assert runner_off.bridge_recycle_deferrals == 0
+
+
+def test_auto_rth_skips_grounded_ready_recharge_loop():
+    """Multi-sortie auto_rth does not cycle grounded full-battery READY UAVs into fake landings."""
+    cfg = {
+        "duration": 1000,
+        "dt": 1,
+        "speed_limit": 5,
+        "min_separation_m": 20,
+        "communication": {"max_range": 100},
+        "enable_auto_rth": True,
+        "return_by_mission_end": True,
+        "recharge_duration_s": 300.0,
+        "arena": {"bounds_x": [0, 1000], "bounds_y": [0, 1000]},
+        "challenge_profile": {
+            "enabled": True,
+            "enforce_sortie_limit": True,
+            "enforce_single_sortie": False,
+            "max_sortie_duration_s": 1200,
+            "enforce_separation": True,
+            "enforce_geofence": True,
+            "enable_relay_manager": True,
+            "enable_connectivity_aware_planning": True,
+            "airspace": {"enabled": True, "staging_pad_radius_m": 75, "corridor_bounds_y": [400, 600]},
+        },
+        "uavs": [
+            {"id": "uav_1", "position": [-75.0, 500.0], "battery_capacity": 5000.0},
+            {"id": "uav_2", "position": [-75.0, 520.0], "battery_capacity": 5000.0},
+        ],
+        "tasks": [
+            {"id": "t1", "position": [10.0, 500.0], "spawn_time": 0.0, "service_duration": 2.0},
+        ],
+    }
+    runner = MissionRunner(cfg)
+    saw_air = {uid: False for uid in runner.initial_snapshot.uavs}
+    pad_only = []
+    for _ in range(runner.scenario.max_ticks):
+        step = runner.step()
+        recs = runner.safety_assessor.report.uav_flight_records
+        for uid, rec in recs.items():
+            if rec.is_airborne and step.snapshot.uavs[uid].active:
+                saw_air[uid] = True
+        for ev in step.events:
+            if ev.event_type.name == "UAV_RECHARGED":
+                saw_air[ev.entity_id] = False
+            elif ev.event_type.name == "UAV_LANDED" and not saw_air.get(ev.entity_id, False):
+                pad_only.append((step.tick, ev.entity_id))
+    assert pad_only == []
+    # run() should also terminate early once all airborne UAVs land and grounded peers stay READY.
+    runner_early = MissionRunner(cfg)
+    res = runner_early.run()
+    assert res.total_ticks < 400
+    assert all(u.sortie_state in (SortieState.READY, SortieState.RECHARGING, SortieState.LANDED) for u in res.final_snapshot.uavs.values())
