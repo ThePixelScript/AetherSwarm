@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Persistent-task and explicitly labeled pre-aged relay-handoff stress harness (Phase 6F).
+"""Persistent-task and explicitly labeled pre-aged relay-handoff stress harness (Phase 6H).
 
 Exercises DynamicRelayManager handoff eligibility, rejection, dispatch, completion,
 and abort counters through the full MissionRunner pipeline (kinematics, separation,
-geofence, Gamma, and RTH active on every tick) and verifies continuous swept
-separation >= 20.0 m across every moving and airborne pair.
+geofence, Gamma, and RTH active on every tick) and reports outages, task progress,
+continuous swept separation (>= 20.0 m), and RTH outcomes.
 
 All pre-aged scenarios are explicitly tagged SYNTHETIC_PRE_AGED and persistent-task
 scenarios are explicitly tagged SYNTHETIC_PERSISTENT_TASK so they are never conflated
@@ -56,7 +56,8 @@ def _swept_step_min(runner: MissionRunner, previous, step) -> tuple[float | None
     return min(moving, default=None), min(airborne, default=None)
 
 
-def _base_config(duration: int, spawn_time: int, service_duration: float) -> dict[str, Any]:
+def _base_config(duration: int, spawn_time: int, service_duration: float, *, include_spare: bool = True) -> dict[str, Any]:
+    uav_specs = (("I", 500), ("U", 520), ("D", 460), ("P", 540)) if include_spare else (("I", 500), ("U", 520), ("D", 460))
     return {
         "duration": duration,
         "dt": 1,
@@ -82,7 +83,7 @@ def _base_config(duration: int, spawn_time: int, service_duration: float) -> dic
         },
         "uavs": [
             {"id": uid, "position": [-75, y], "battery_capacity": 7560}
-            for uid, y in zip(("I", "U", "D", "P"), (500, 520, 460, 540))
+            for uid, y in uav_specs
         ],
         "tasks": [
             {
@@ -95,6 +96,18 @@ def _base_config(duration: int, spawn_time: int, service_duration: float) -> dic
     }
 
 
+def _track_surveyor_outage(runner: MissionRunner, step) -> int:
+    snap = step.snapshot
+    d_uav = snap.uavs.get("D")
+    if d_uav is None or not d_uav.active:
+        return 0
+    rec = runner.safety_assessor.report.uav_flight_records.get("D")
+    if rec is None or not rec.is_airborne:
+        return 0
+    net = runner.comm_analyzer.analyze(snap)
+    return 0 if "D" in net.connected_uav_ids else 1
+
+
 def _collect_summary(
     name: str,
     scenario_kind: str,
@@ -102,19 +115,22 @@ def _collect_summary(
     swept_all: float,
     swept_air: float,
     swap_ticks: list[int],
+    outage_ticks: int,
     notes: str,
 ) -> dict[str, Any]:
     mgr = runner.relay_manager
     rep = runner.safety_assessor.report
     v_counts = Counter(v.violation_type for v in rep.violations)
-    task = runner.state_store.snapshot().tasks["survey_persist"]
+    snap = runner.state_store.snapshot()
+    task = snap.tasks["survey_persist"]
     return {
         "scenario": name,
         "scenario_kind": scenario_kind,
         "notes": notes,
-        "ticks": runner.state_store.snapshot().simulation_tick,
+        "ticks": snap.simulation_tick,
         "task_status": task.status.name,
         "task_progress_s": round(task.service_progress, 2),
+        "surveyor_outage_ticks": outage_ticks,
         "handoff_eligible_events": mgr.handoff_eligible_events,
         "handoff_rejections": mgr.handoff_rejections,
         "handoff_rejection_reasons": dict(sorted(mgr.handoff_rejection_reasons.items())),
@@ -122,7 +138,14 @@ def _collect_summary(
         "handoff_completions": mgr.handoff_completions,
         "handoff_aborts": mgr.handoff_aborts,
         "handoff_abort_reasons": dict(sorted(mgr.handoff_abort_reasons.items())),
+        "relay_losses": mgr.relay_losses,
+        "chain_failures": mgr.relay_chain_failures,
+        "chain_recoveries": mgr.relay_chain_recoveries,
         "swap_ticks": swap_ticks,
+        "rth_outcomes": {
+            uid: {"rth": u.rth_state.name, "sortie": u.sortie_state.name}
+            for uid, u in sorted(snap.uavs.items())
+        },
         "min_swept_all_m": None if swept_all == float("inf") else round(swept_all, 6),
         "min_swept_airborne_m": None if swept_air == float("inf") else round(swept_air, 6),
         "violations_by_type": dict(sorted(v_counts.items())),
@@ -130,10 +153,13 @@ def _collect_summary(
 
 
 def run_persistent_case(case: str) -> dict[str, Any]:
-    """Run un-aged persistent-task handoff scenario (warm or pad spare)."""
-    if case not in ("warm", "pad"):
+    """Run un-aged persistent-task handoff scenario (warm, pad, no_spare, or relay_failure)."""
+    if case not in ("warm", "pad", "no_spare", "relay_failure"):
         raise ValueError(f"Unsupported persistent case: {case}")
-    runner = MissionRunner(_base_config(duration=1800, spawn_time=1050, service_duration=1300.0))
+    include_spare = case != "no_spare"
+    runner = MissionRunner(
+        _base_config(duration=1800, spawn_time=1050, service_duration=1300.0, include_spare=include_spare)
+    )
     mgr = runner.relay_manager
     cmds = {
         0: AssignRelayRoleCommand(0, "I", STATION, "D"),
@@ -143,9 +169,12 @@ def run_persistent_case(case: str) -> dict[str, Any]:
     if case == "warm":
         cmds[950] = AssignRelayRoleCommand(950, "P", STANDBY)
         cmds[1000] = ReleaseRelayRoleCommand(1000, "P", Role.IDLE)
+    elif case == "relay_failure":
+        cmds[1110] = FailUAVCommand(1110, "I")
 
     swept_all = swept_air = float("inf")
     swap_ticks: list[int] = []
+    outage_ticks = 0
     for t in range(runner.scenario.max_ticks):
         if t in cmds:
             res = runner.state_store.apply([cmds[t]])
@@ -163,6 +192,8 @@ def run_persistent_case(case: str) -> dict[str, Any]:
             )
         prev = runner.state_store.snapshot()
         step = runner.step()
+        if t >= 1050:
+            outage_ticks += _track_surveyor_outage(runner, step)
         m_all, m_air = _swept_step_min(runner, prev, step)
         if m_all is not None:
             swept_all = min(swept_all, m_all)
@@ -178,7 +209,8 @@ def run_persistent_case(case: str) -> dict[str, Any]:
         swept_all,
         swept_air,
         swap_ticks,
-        "No flight-record aging; service_duration=1300s spans incumbent sortie rotation window.",
+        outage_ticks,
+        f"No flight-record aging; service_duration=1300s (case={case}).",
     )
 
 
@@ -200,6 +232,7 @@ def run_pre_aged_case(mode: str) -> dict[str, Any]:
     fail_tick: int | None = None
     swept_all = swept_air = float("inf")
     swap_ticks: list[int] = []
+    outage_ticks = 0
 
     for t in range(runner.scenario.max_ticks):
         if t in cmds:
@@ -243,6 +276,8 @@ def run_pre_aged_case(mode: str) -> dict[str, Any]:
 
         prev = runner.state_store.snapshot()
         step = runner.step()
+        if t >= 100:
+            outage_ticks += _track_surveyor_outage(runner, step)
         m_all, m_air = _swept_step_min(runner, prev, step)
         if m_all is not None:
             swept_all = min(swept_all, m_all)
@@ -268,6 +303,7 @@ def run_pre_aged_case(mode: str) -> dict[str, Any]:
         swept_all,
         swept_air,
         swap_ticks,
+        outage_ticks,
         note_map[mode],
     )
 
@@ -276,6 +312,8 @@ def run_all() -> list[dict[str, Any]]:
     return [
         run_persistent_case("warm"),
         run_persistent_case("pad"),
+        run_persistent_case("no_spare"),
+        run_persistent_case("relay_failure"),
         run_pre_aged_case("complete"),
         run_pre_aged_case("abort"),
         run_pre_aged_case("shared_station_reject"),

@@ -239,6 +239,56 @@ class MissionResult:
         return out
 
 
+def _find_bridge_uav_ids(
+    snapshot: StateSnapshot,
+    net_analysis: Any,
+    flight_records: Mapping[str, Any],
+) -> set[str]:
+    """Return airborne UAVs whose removal disconnects any active airborne peer from GCS."""
+    if net_analysis is None or not net_analysis.network or not net_analysis.gcs_id:
+        return set()
+    gcs_id = net_analysis.gcs_id
+    adj: dict[str, set[str]] = {}
+    for link in net_analysis.network.links:
+        if link.active and link.estimated_pdr > 0.0:
+            adj.setdefault(link.source_id, set()).add(link.target_id)
+            adj.setdefault(link.target_id, set()).add(link.source_id)
+    if gcs_id not in adj:
+        return set()
+    airborne = {
+        uid
+        for uid, u in snapshot.uavs.items()
+        if u.active
+        and u.sortie_state not in (SortieState.LANDED, SortieState.RECHARGING)
+        and (rec := flight_records.get(uid)) is not None
+        and getattr(rec, "is_airborne", False)
+    }
+    if len(airborne) < 2:
+        return set()
+
+    def _reachable(blocked: str | None) -> set[str]:
+        seen = {gcs_id}
+        stack = [gcs_id]
+        while stack:
+            cur = stack.pop()
+            for nxt in adj.get(cur, ()):
+                if nxt != blocked and nxt not in seen:
+                    seen.add(nxt)
+                    stack.append(nxt)
+        return seen
+
+    base = _reachable(None) & airborne
+    if len(base) < 2:
+        return set()
+    direct_gcs = adj.get(gcs_id, set())
+    bridges: set[str] = set()
+    for uid in sorted(base):
+        without = _reachable(uid)
+        if any(peer != uid and peer not in direct_gcs and peer not in without for peer in base):
+            bridges.add(uid)
+    return bridges
+
+
 class MissionRunner:
     """Deterministic central multi-tick coordinator for swarm mission scenarios."""
 
@@ -736,6 +786,11 @@ class MissionRunner:
                         t.status in (TaskStatus.ASSIGNED, TaskStatus.IN_PROGRESS)
                         for t in snap_recycle.tasks.values()
                     )
+                    bridge_ids = _find_bridge_uav_ids(
+                        snap_recycle,
+                        self.comm_analyzer.analyze(snap_recycle),
+                        flight_recs,
+                    )
                     for u in sorted(snap_recycle.uavs.values(), key=lambda x: x.id):
                         if (
                             u.active
@@ -757,7 +812,9 @@ class MissionRunner:
                                     u.position_xy[0] <= 40.0
                                     and 380.0 <= u.position_xy[1] <= 620.0
                                 )
-                                if is_at_staging or rem_sortie < 300.0 or u.battery_percent < 70.0:
+                                # Defer optional early staging recycle (never mandatory reserve/battery RTH)
+                                # while this idle UAV is a live articulation bridge for an airborne peer.
+                                if (is_at_staging and u.id not in bridge_ids) or rem_sortie < 300.0 or u.battery_percent < 70.0:
                                     idle_recycle_cmds.append(
                                         StartRTHCommand(
                                             source_tick=current_tick,

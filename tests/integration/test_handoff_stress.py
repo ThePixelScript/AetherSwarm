@@ -4,8 +4,6 @@ from __future__ import annotations
 from pathlib import Path
 from runpy import run_path
 
-import pytest
-
 _STRESS = run_path(str(Path(__file__).resolve().parents[2] / "scripts" / "run_handoff_stress.py"))
 
 
@@ -16,6 +14,7 @@ def test_persistent_warm_exercises_handoff_completion_safely():
     assert row["handoff_dispatches"] >= 1
     assert row["handoff_completions"] >= 1
     assert row["handoff_aborts"] == 0
+    assert row["surveyor_outage_ticks"] == 0
     assert row["min_swept_all_m"] >= 20.0 - 1e-6
     assert row["min_swept_airborne_m"] >= 20.0 - 1e-6
     assert not row["violations_by_type"]
@@ -29,6 +28,32 @@ def test_persistent_pad_records_honest_rejections_safely():
     assert row["handoff_rejection_reasons"]
     assert row["handoff_dispatches"] == 0
     assert row["handoff_completions"] == 0
+    assert row["surveyor_outage_ticks"] == 0
+    assert row["min_swept_all_m"] >= 20.0 - 1e-6
+    assert row["min_swept_airborne_m"] >= 20.0 - 1e-6
+    assert not row["violations_by_type"]
+
+
+def test_persistent_no_spare_records_honest_rejections_safely():
+    row = _STRESS["run_persistent_case"]("no_spare")
+    assert row["scenario_kind"] == "SYNTHETIC_PERSISTENT_TASK"
+    assert row["handoff_eligible_events"] >= 1
+    assert row["handoff_rejections"] >= 1
+    assert row["handoff_dispatches"] == 0
+    assert row["handoff_completions"] == 0
+    assert row["min_swept_all_m"] >= 20.0 - 1e-6
+    assert row["min_swept_airborne_m"] >= 20.0 - 1e-6
+    assert not row["violations_by_type"]
+
+
+def test_persistent_relay_failure_reports_loss_and_no_fake_recovery():
+    row = _STRESS["run_persistent_case"]("relay_failure")
+    assert row["scenario_kind"] == "SYNTHETIC_PERSISTENT_TASK"
+    assert row["relay_losses"] >= 1
+    assert row["chain_failures"] >= 1
+    assert row["chain_recoveries"] == 0
+    assert row["handoff_completions"] == 0
+    assert row["surveyor_outage_ticks"] > 0
     assert row["min_swept_all_m"] >= 20.0 - 1e-6
     assert row["min_swept_airborne_m"] >= 20.0 - 1e-6
     assert not row["violations_by_type"]
