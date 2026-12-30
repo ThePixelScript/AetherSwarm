@@ -42,7 +42,7 @@ def test_persistent_planner_pad_spares_completes_without_fake_handoff():
     assert row["task_status"] == "COMPLETE"
     assert row["handoff_eligible_events"] >= 1
     assert row["handoff_rejections"] >= 1
-    assert "insufficient_incumbent_reserve" in row["handoff_rejection_reasons"]
+    assert "no_connected_idle_spare" in row["handoff_rejection_reasons"]
     assert row["handoff_dispatches"] == 0
     assert row["e2e_outage_ticks"] == 0
     assert row["min_swept_all_m"] >= 20.0 - 1e-6

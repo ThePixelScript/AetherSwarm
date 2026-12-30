@@ -21,7 +21,7 @@ from ..core.constants import EPSILON
 from ..core.enums import FailureState, Role, RTHState, SortieState
 from ..core.models import StateSnapshot, UAVState
 from ..interfaces.communication import NetworkAnalysis
-from .handoff import HandoffGuard, usable
+from .handoff import HandoffGuard, route_via_portal, usable
 
 
 @dataclass(frozen=True)
@@ -36,11 +36,16 @@ class RelayManagementConfig:
     airborne_reuse_tolerance_m: float = 25.0  # Phase 5: station tolerance for reusing eligible airborne relays
     handoff_rf_margin_m: float = 5.0
     handoff_clearance_m: float = 1.0
+    enable_predictive_handoff: bool = False
+    predictive_lead_margin_s: float = 15.0
+    handoff_verification_ticks: int = 1
 
     def __post_init__(self):
-        for margin in (self.handoff_rf_margin_m, self.handoff_clearance_m):
+        for margin in (self.handoff_rf_margin_m, self.handoff_clearance_m, self.predictive_lead_margin_s):
             if not math.isfinite(margin) or margin < 0:
                 raise ValueError("Handoff margins must be finite and non-negative")
+        if self.handoff_verification_ticks < 1:
+            raise ValueError("handoff_verification_ticks must be >= 1")
 
 
 class ChainStatus:
@@ -98,7 +103,7 @@ class DynamicRelayManager:
         self.relay_chain_recoveries: int = 0
         self.chain_maintenance_duration_s: float = 0.0
 
-        # Phase 6F Handoff Admission & Lifecycle Counters
+        # Phase 6F/6J Handoff Admission & Lifecycle Counters
         self.handoff_eligible_events: int = 0
         self.handoff_rejections: int = 0
         self.handoff_rejection_reasons: Dict[str, int] = {}
@@ -106,6 +111,7 @@ class DynamicRelayManager:
         self.handoff_completions: int = 0
         self.handoff_aborts: int = 0
         self.handoff_abort_reasons: Dict[str, int] = {}
+        self.handoff_trace: List[Dict[str, Any]] = []
 
         self.connected_time_before_handoff: float = 0.0
         self.connected_time_after_handoff: float = 0.0
@@ -145,6 +151,7 @@ class DynamicRelayManager:
         self.handoff_completions = 0
         self.handoff_aborts = 0
         self.handoff_abort_reasons.clear()
+        self.handoff_trace.clear()
         self.connected_time_before_handoff = 0.0
         self.connected_time_after_handoff = 0.0
         self._active_handoff = None
@@ -735,8 +742,24 @@ class DynamicRelayManager:
                 continue
 
             # A lost or returning relay cannot participate in a live swap.
-            # Let task monitoring replan without crediting a recovery on dispatch.
+            # Release any in-transit replacement so predictive spares are never orphaned.
             if guard and any(not usable(snapshot.uavs.get(r)) for r in chain.relay_ids):
+                for p_idx in list(chain.pending_handoffs.keys()):
+                    p_h = chain.pending_handoffs.pop(p_idx)
+                    p_rep = p_h["replacement_id"]
+                    p_rep_u = snapshot.uavs.get(p_rep)
+                    if p_h.get("incumbent_id") is not None:
+                        self._record_handoff_abort("incumbent_lost_or_rth")
+                        self.handoff_trace.append({
+                            "tick": tick, "event": "ABORT", "chain_id": chain.chain_id,
+                            "incumbent_id": p_h.get("incumbent_id"), "replacement_id": p_rep,
+                            "reason": "incumbent_lost_or_rth",
+                        })
+                    self.relay_positions.pop(p_rep, None)
+                    if usable(p_rep_u) and p_rep_u.role == Role.RELAY:
+                        commands.append(ReleaseRelayRoleCommand(tick, p_rep, Role.IDLE))
+                        commands.append(StartRTHCommand(tick, p_rep))
+                        self.relay_releases += 1
                 if chain.status != ChainStatus.DEGRADED:
                     self.relay_chain_failures += 1
                     if any(not snapshot.uavs.get(r) or not snapshot.uavs[r].active for r in chain.relay_ids):
@@ -778,6 +801,11 @@ class DynamicRelayManager:
                             chain.pending_handoffs.pop(idx)
                             if handoff.get("incumbent_id") is not None:
                                 self._record_handoff_abort(abort_reason)
+                                self.handoff_trace.append({
+                                    "tick": tick, "event": "ABORT", "chain_id": chain.chain_id,
+                                    "incumbent_id": handoff.get("incumbent_id"), "replacement_id": rep_id,
+                                    "reason": abort_reason,
+                                })
                             self.relay_positions.pop(rep_id, None)
                             chain.status = ChainStatus.ACTIVE
                             if usable(rep_u) and rep_u.role == Role.RELAY:
@@ -860,7 +888,23 @@ class DynamicRelayManager:
                     # Check if replacement has arrived at the station (tolerance <= 1.0m)
                     dist_station = math.hypot(rep_u.position_xy[0] - st_pos[0], rep_u.position_xy[1] - st_pos[1])
                     if dist_station <= 1.0:
+                        if "arrived_tick" not in handoff:
+                            handoff["arrived_tick"] = tick
+                            self.handoff_trace.append({
+                                "tick": tick, "event": "ARRIVAL", "chain_id": chain.chain_id,
+                                "incumbent_id": inc_id, "replacement_id": rep_id,
+                                "position_xy": [round(rep_u.position_xy[0], 2), round(rep_u.position_xy[1], 2)],
+                            })
                         if self._verify_replacement_connectivity(rep_id, idx, chain, snapshot, network_analysis):
+                            if "verified_tick" not in handoff:
+                                handoff["verified_tick"] = tick
+                                self.handoff_trace.append({
+                                    "tick": tick, "event": "LINK_VERIFIED", "chain_id": chain.chain_id,
+                                    "incumbent_id": inc_id, "replacement_id": rep_id,
+                                })
+                            if guard and (tick - handoff["arrived_tick"]) + 1 < self.config.handoff_verification_ticks:
+                                chain.status = ChainStatus.HANDOFF
+                                continue
                             # Make-before-break handoff completion (atomic swap)
                             commands.append(HandoffRelayCommand(
                                 source_tick=tick,
@@ -886,6 +930,12 @@ class DynamicRelayManager:
                             self.relay_chain_handoffs += 1
                             if inc_id is not None:
                                 self.handoff_completions += 1
+                                self.handoff_trace.append({
+                                    "tick": tick, "event": "SWAP", "chain_id": chain.chain_id,
+                                    "incumbent_id": inc_id, "replacement_id": rep_id,
+                                    "station_position": [round(st_pos[0], 2), round(st_pos[1], 2)],
+                                    "is_cold_spare": bool(handoff.get("is_cold_spare", False)),
+                                })
 
                             if inc_id:
                                 self.relay_to_chain.pop(inc_id, None)
@@ -904,7 +954,15 @@ class DynamicRelayManager:
                             chain.status = ChainStatus.HANDOFF
                             continue
                     else:
-                        # Replacement still in transit
+                        # Replacement still in transit; steer via portal when crossing corridor.
+                        if guard and self.config.enable_predictive_handoff:
+                            wps = route_via_portal(
+                                rep_u.position_xy,
+                                st_pos,
+                                guard.safety.airspace,
+                                gcs_pos,
+                            )
+                            commands.append(SetTargetPositionCommand(source_tick=tick, uav_id=rep_id, target_position=wps[0], speed=speed_limit))
                         chain.status = ChainStatus.HANDOFF
                         continue
 
@@ -959,9 +1017,20 @@ class DynamicRelayManager:
                     sortie_near_rth = rem_sortie <= (return_time_s + self.config.rth_handoff_margin_s)
 
                 is_rth = (ru.rth_state != RTHState.NONE or battery_near_rth or sortie_near_rth)
-                if is_rth:
+                pred_budget = None
+                plan = None
+                guard_reason = None
+                should_consider = is_rth
+                reserved = self._get_all_reserved_uav_ids()
+                if guard and self.config.enable_predictive_handoff:
+                    if chain.status == ChainStatus.ACTIVE and not chain.pending_handoffs and len(self.relay_dependent_surveyors.get(rid, ())) <= 1:
+                        should_consider, plan, guard_reason, pred_budget = guard.evaluate_predictive_admission(
+                            chain, idx, reserved, reactive_trigger=is_rth
+                        )
+                    else:
+                        should_consider = is_rth
+                if should_consider:
                     self.handoff_eligible_events += 1
-                    reserved = self._get_all_reserved_uav_ids()
                     if guard:
                         if chain.status != ChainStatus.ACTIVE:
                             self._record_handoff_rejection("chain_not_active")
@@ -972,7 +1041,8 @@ class DynamicRelayManager:
                         if len(self.relay_dependent_surveyors.get(rid, ())) > 1:
                             self._record_handoff_rejection("shared_station")
                             continue
-                        plan, guard_reason = guard.choose_with_reason(chain, idx, reserved)
+                        if not self.config.enable_predictive_handoff:
+                            plan, guard_reason = guard.choose_with_reason(chain, idx, reserved)
                         if not plan:
                             self._record_handoff_rejection(guard_reason or "guard_rejected")
                             continue  # Leave independent safety RTH in control.
@@ -1024,17 +1094,30 @@ class DynamicRelayManager:
                                 commands.append(StartRTHCommand(source_tick=tick, uav_id=ru.id))
                         else:
                             # MAKE-BEFORE-BREAK DISPATCH:
-                            # Replacement is dispatched to station while incumbent stays active
+                            # Replacement is dispatched to station (via portal if crossing corridor) while incumbent stays active.
+                            first_wp = pred_budget.waypoints[0] if pred_budget is not None else st_pos
+                            is_cold_disp = bool(pred_budget.is_cold_spare) if pred_budget is not None else False
                             commands.append(AssignRelayRoleCommand(source_tick=tick, uav_id=rep_id, target_position=st_pos, relay_for_uav_id=chain.surveyor_id))
-                            commands.append(SetTargetPositionCommand(source_tick=tick, uav_id=rep_id, target_position=st_pos, speed=speed_limit))
+                            commands.append(SetTargetPositionCommand(source_tick=tick, uav_id=rep_id, target_position=first_wp, speed=speed_limit))
                             self.relay_assignments += 1
                             self.handoff_dispatches += 1
                             self.relay_positions[rep_id] = st_pos
+                            self.handoff_trace.append({
+                                "tick": tick, "event": "DISPATCH", "chain_id": chain.chain_id,
+                                "incumbent_id": ru.id, "replacement_id": rep_id,
+                                "station_position": [round(st_pos[0], 2), round(st_pos[1], 2)],
+                                "first_waypoint": [round(first_wp[0], 2), round(first_wp[1], 2)],
+                                "is_cold_spare": is_cold_disp,
+                                "rem_before_rth_s": round(pred_budget.rem_before_rth_s, 2) if pred_budget is not None else None,
+                                "t_approach_s": round(pred_budget.t_approach_s, 2) if pred_budget is not None else None,
+                                "t_verify_s": round(pred_budget.t_verify_s, 2) if pred_budget is not None else None,
+                            })
                             chain.pending_handoffs[idx] = {
                                 "station_idx": idx,
                                 "incumbent_id": ru.id,
                                 "replacement_id": rep_id,
                                 "station_position": st_pos,
+                                "is_cold_spare": is_cold_disp,
                                 "status": "IN_PROGRESS",
                                 "start_tick": tick,
                                 "start_time": snapshot.simulation_time,

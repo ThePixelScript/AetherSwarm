@@ -304,6 +304,7 @@ class MissionRunner:
         connectivity_planner: Optional[ConnectivityAwarePlanner] = None,
         discovery_manager: Optional[DiscoveryManager] = None,
         preserve_idle_bridges: Optional[bool] = None,
+        enable_predictive_handoff: Optional[bool] = None,
     ):
         if isinstance(scenario, ScenarioConfig):
             self.scenario = scenario
@@ -316,6 +317,11 @@ class MissionRunner:
             bool(getattr(self.scenario, "preserve_idle_bridges", True))
             if preserve_idle_bridges is None
             else bool(preserve_idle_bridges)
+        )
+        self.enable_predictive_handoff = (
+            bool(getattr(self.scenario, "enable_predictive_handoff", False))
+            if enable_predictive_handoff is None
+            else bool(enable_predictive_handoff)
         )
         self.safety_hook = safety_hook
         self._custom_autonomy_adapter = autonomy_adapter
@@ -385,6 +391,16 @@ class MissionRunner:
             self.relay_manager = relay_manager
         elif getattr(self.scenario, "enable_relay_manager", False) or getattr(challenge_profile, "enable_relay_manager", False):
             self.relay_manager = DynamicRelayManager()
+        if self.relay_manager is not None and enable_predictive_handoff is not None:
+            self.relay_manager.config = replace(
+                self.relay_manager.config,
+                enable_predictive_handoff=self.enable_predictive_handoff,
+            )
+        elif self.relay_manager is not None and getattr(self.scenario, "enable_predictive_handoff", False):
+            self.relay_manager.config = replace(
+                self.relay_manager.config,
+                enable_predictive_handoff=True,
+            )
 
         self.connectivity_planner: Optional[ConnectivityAwarePlanner] = None
         if connectivity_planner is not None:
